@@ -236,6 +236,7 @@ impl<'a> Lexer<'a> {
             "return" => TokenKind::Return,
             "for" => TokenKind::For,
             "in" => TokenKind::In,
+            "while" => TokenKind::While,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "true" => TokenKind::True,

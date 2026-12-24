@@ -10,7 +10,7 @@
 //! @depends semantics::types, syntax::ast, syntax::span
 
 use crate::semantics::types::{
-    ConsumptionReason, OwnershipState, SemanticError, SemanticErrorKind, Type,
+    ConsumptionReason, OwnershipState, SemanticError, SemanticErrorKind, Type, ValueStage,
 };
 use crate::syntax::ast::{
     BinaryOp, CallArgument, CircuitDecl, Expr, LoopUpdate, Program, Statement, UnaryOp,
@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 struct Binding {
     value_type: Type,
     ownership: OwnershipState,
+    stage: ValueStage,
 }
 
 /// Summary signature for a user-defined `circuit` declaration.
@@ -59,6 +60,7 @@ impl TypeChecker {
             Binding {
                 value_type: Type::Float,
                 ownership: OwnershipState::Available,
+                stage: ValueStage::Comptime,
             },
         );
         root_scope.insert(
@@ -66,6 +68,7 @@ impl TypeChecker {
             Binding {
                 value_type: Type::GraphNamespace,
                 ownership: OwnershipState::Available,
+                stage: ValueStage::Comptime,
             },
         );
         root_scope.insert(
@@ -73,6 +76,7 @@ impl TypeChecker {
             Binding {
                 value_type: Type::HypergraphNamespace,
                 ownership: OwnershipState::Available,
+                stage: ValueStage::Comptime,
             },
         );
         root_scope.insert(
@@ -80,6 +84,7 @@ impl TypeChecker {
             Binding {
                 value_type: Type::InitNamespace,
                 ownership: OwnershipState::Available,
+                stage: ValueStage::Comptime,
             },
         );
         root_scope.insert(
@@ -87,6 +92,7 @@ impl TypeChecker {
             Binding {
                 value_type: Type::DensityMatrixNamespace,
                 ownership: OwnershipState::Available,
+                stage: ValueStage::Comptime,
             },
         );
         root_scope.insert(
@@ -94,6 +100,7 @@ impl TypeChecker {
             Binding {
                 value_type: Type::ChannelNamespace,
                 ownership: OwnershipState::Available,
+                stage: ValueStage::Comptime,
             },
         );
         root_scope.insert(
@@ -101,6 +108,7 @@ impl TypeChecker {
             Binding {
                 value_type: Type::PovmNamespace,
                 ownership: OwnershipState::Available,
+                stage: ValueStage::Comptime,
             },
         );
         Self {
@@ -224,7 +232,7 @@ impl TypeChecker {
                 value,
                 span,
             } => {
-                let inferred = self.check_expr(value);
+                let (inferred, stage) = self.check_expr_staged(value);
 
                 // Moving a quantum binding via `let b = a;` consumes `a` to uphold no-cloning.
                 if let Expr::Identifier {
@@ -245,7 +253,19 @@ impl TypeChecker {
 
                 let final_type = if let Some(ann) = type_annotation {
                     let declared = Type::from_annotation(ann);
-                    if !inferred.is_compatible_with(&declared) {
+                    if stage == ValueStage::Runtime
+                        && declared != Type::Bit
+                        && declared != Type::Bool
+                    {
+                        self.push_error(
+                            SemanticErrorKind::StageMismatch,
+                            format!(
+                                "Cannot bind runtime classical value of type {} to compile-time '{}' of declared type {}",
+                                inferred, name, declared
+                            ),
+                            *span,
+                        );
+                    } else if !inferred.is_compatible_with(&declared) {
                         self.push_error(
                             SemanticErrorKind::TypeMismatch,
                             format!(
@@ -260,10 +280,47 @@ impl TypeChecker {
                     inferred
                 };
 
-                self.define_binding(name.clone(), final_type);
+                let final_stage = if final_type == Type::Bit {
+                    ValueStage::Runtime
+                } else {
+                    stage
+                };
+                self.define_binding_with_stage(name.clone(), final_type, final_stage);
+            }
+            Statement::Assign { name, value, span } => {
+                let Some(existing) = self.lookup_binding(name).cloned() else {
+                    self.push_error(
+                        SemanticErrorKind::UndefinedSymbol,
+                        format!("Undefined identifier '{}' in assignment", name),
+                        *span,
+                    );
+                    let _ = self.check_expr_staged(value);
+                    return;
+                };
+                if existing.value_type != Type::Bit {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        format!(
+                            "Only runtime classical 'Bit' variables can be reassigned; '{}' has type {}",
+                            name, existing.value_type
+                        ),
+                        *span,
+                    );
+                }
+                let (val_ty, _) = self.check_expr_staged(value);
+                if val_ty != Type::Bit {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!(
+                            "Cannot assign value of type {} to Bit variable '{}'",
+                            val_ty, name
+                        ),
+                        *span,
+                    );
+                }
             }
             Statement::Expression { expr, .. } => {
-                self.check_expr(expr);
+                let _ = self.check_expr_staged(expr);
             }
             Statement::Return { value, span } => {
                 let actual = match value {
@@ -299,9 +356,15 @@ impl TypeChecker {
                 body,
                 span,
             } => {
-                let start_ty = self.check_expr(start);
-                let end_ty = self.check_expr(end);
-                if start_ty != Type::Int || end_ty != Type::Int {
+                let (start_ty, start_stage) = self.check_expr_staged(start);
+                let (end_ty, end_stage) = self.check_expr_staged(end);
+                if start_stage == ValueStage::Runtime || end_stage == ValueStage::Runtime {
+                    self.push_error(
+                        SemanticErrorKind::StageMismatch,
+                        "Loop range bounds must be compile-time Int values, not runtime measurement results",
+                        *span,
+                    );
+                } else if start_ty != Type::Int || end_ty != Type::Int {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
                         format!(
@@ -327,8 +390,14 @@ impl TypeChecker {
                 body,
                 span,
             } => {
-                let init_ty = self.check_expr(init);
-                if init_ty != Type::Int {
+                let (init_ty, init_stage) = self.check_expr_staged(init);
+                if init_stage == ValueStage::Runtime {
+                    self.push_error(
+                        SemanticErrorKind::StageMismatch,
+                        "For-loop initializer must be a compile-time Int",
+                        init.get_span(),
+                    );
+                } else if init_ty != Type::Int {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
                         format!("For-loop initializer must be Int, found {}", init_ty),
@@ -338,8 +407,14 @@ impl TypeChecker {
                 self.push_scope();
                 self.define_binding(variable.clone(), Type::Int);
 
-                let cond_ty = self.check_expr(condition);
-                if cond_ty != Type::Bool {
+                let (cond_ty, cond_stage) = self.check_expr_staged(condition);
+                if cond_stage == ValueStage::Runtime {
+                    self.push_error(
+                        SemanticErrorKind::StageMismatch,
+                        "For-loop condition must be a compile-time Bool (use 'while' for runtime Bit loops)",
+                        condition.get_span(),
+                    );
+                } else if cond_ty != Type::Bool {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
                         format!("For-loop condition must be Bool, found {}", cond_ty),
@@ -363,8 +438,14 @@ impl TypeChecker {
                     LoopUpdate::AddAssign(rhs)
                     | LoopUpdate::SubAssign(rhs)
                     | LoopUpdate::Assign(rhs) => {
-                        let rhs_ty = self.check_expr(rhs);
-                        if rhs_ty != Type::Int {
+                        let (rhs_ty, rhs_stage) = self.check_expr_staged(rhs);
+                        if rhs_stage == ValueStage::Runtime {
+                            self.push_error(
+                                SemanticErrorKind::StageMismatch,
+                                "For-loop update expression must be a compile-time Int",
+                                rhs.get_span(),
+                            );
+                        } else if rhs_ty != Type::Int {
                             self.push_error(
                                 SemanticErrorKind::TypeMismatch,
                                 format!("For-loop update expression must be Int, found {}", rhs_ty),
@@ -385,82 +466,157 @@ impl TypeChecker {
                 else_branch,
                 span,
             } => {
-                let cond_ty = self.check_expr(condition);
-                if cond_ty != Type::Bool {
+                let (cond_ty, cond_stage) = self.check_expr_staged(condition);
+                if cond_ty != Type::Bool && cond_ty != Type::Bit {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
-                        format!("If condition must be Bool, found {}", cond_ty),
+                        format!("If condition must be Bool or Bit, found {}", cond_ty),
                         *span,
                     );
                 }
-                self.push_scope();
-                for inner in then_branch {
-                    self.check_statement(inner, expected_return);
-                }
-                self.pop_scope();
+                let is_runtime = cond_stage == ValueStage::Runtime || cond_ty == Type::Bit;
+                if is_runtime {
+                    let pre_snap = self.snapshot_quantum_ownership();
 
-                if !else_branch.is_empty() {
+                    self.push_scope();
+                    for inner in then_branch {
+                        self.check_statement(inner, expected_return);
+                    }
+                    self.pop_scope();
+                    let then_snap = self.snapshot_quantum_ownership();
+
+                    self.restore_quantum_ownership(&pre_snap);
                     self.push_scope();
                     for inner in else_branch {
                         self.check_statement(inner, expected_return);
                     }
                     self.pop_scope();
+                    let else_snap = self.snapshot_quantum_ownership();
+
+                    self.verify_balanced_branches(&then_snap, &else_snap, *span);
+                    self.restore_quantum_ownership(&then_snap);
+                } else {
+                    self.push_scope();
+                    for inner in then_branch {
+                        self.check_statement(inner, expected_return);
+                    }
+                    self.pop_scope();
+
+                    if !else_branch.is_empty() {
+                        self.push_scope();
+                        for inner in else_branch {
+                            self.check_statement(inner, expected_return);
+                        }
+                        self.pop_scope();
+                    }
                 }
+            }
+            Statement::While {
+                condition,
+                max_iterations,
+                body,
+                span,
+            } => {
+                let (cond_ty, _cond_stage) = self.check_expr_staged(condition);
+                if cond_ty != Type::Bool && cond_ty != Type::Bit {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!("While condition must be Bool or Bit, found {}", cond_ty),
+                        condition.get_span(),
+                    );
+                }
+                if let Some(max_expr) = max_iterations {
+                    let (max_ty, max_stage) = self.check_expr_staged(max_expr);
+                    if max_stage == ValueStage::Runtime {
+                        self.push_error(
+                            SemanticErrorKind::StageMismatch,
+                            "While loop max iteration bound must be a compile-time Int",
+                            max_expr.get_span(),
+                        );
+                    } else if max_ty != Type::Int {
+                        self.push_error(
+                            SemanticErrorKind::TypeMismatch,
+                            format!("While loop max iteration bound must be Int, found {}", max_ty),
+                            max_expr.get_span(),
+                        );
+                    }
+                }
+
+                let pre_snap = self.snapshot_quantum_ownership();
+                self.push_scope();
+                for inner in body {
+                    self.check_statement(inner, expected_return);
+                }
+                self.pop_scope();
+                let post_snap = self.snapshot_quantum_ownership();
+
+                self.verify_while_loop_invariant(&pre_snap, &post_snap, *span);
+                self.restore_quantum_ownership(&pre_snap);
             }
         }
     }
 
-    /// Type-checks an expression and verifies that any referenced quantum resources are live.
+    /// Type-checks an expression and returns both its semantic `Type` and `ValueStage`.
     ///
     /// @param expr Expression AST node.
-    /// @return Inferred semantic `Type` (falls back to `Type::Void` after recording an error).
-    fn check_expr(&mut self, expr: &Expr) -> Type {
+    /// @return `(Type, ValueStage)` pair.
+    fn check_expr_staged(&mut self, expr: &Expr) -> (Type, ValueStage) {
         match expr {
-            Expr::IntLiteral { .. } => Type::Int,
-            Expr::FloatLiteral { .. } => Type::Float,
-            Expr::BoolLiteral { .. } => Type::Bool,
-            Expr::StringLiteral { .. } => Type::String,
-            Expr::Identifier { name, span } => self.check_identifier_read(name, *span),
-            Expr::ArrayLiteral { elements, span } => self.check_array_literal(elements, *span),
-            Expr::Unary { op, operand, span } => self.check_unary(*op, operand, *span),
+            Expr::IntLiteral { .. } => (Type::Int, ValueStage::Comptime),
+            Expr::FloatLiteral { .. } => (Type::Float, ValueStage::Comptime),
+            Expr::BoolLiteral { .. } => (Type::Bool, ValueStage::Comptime),
+            Expr::StringLiteral { .. } => (Type::String, ValueStage::Comptime),
+            Expr::Identifier { name, span } => self.check_identifier_read_staged(name, *span),
+            Expr::ArrayLiteral { elements, span } => {
+                (self.check_array_literal(elements, *span), ValueStage::Comptime)
+            }
+            Expr::Unary { op, operand, span } => self.check_unary_staged(*op, operand, *span),
             Expr::Binary {
                 op,
                 left,
                 right,
                 span,
-            } => self.check_binary(*op, left, right, *span),
+            } => self.check_binary_staged(*op, left, right, *span),
             Expr::Call {
                 callee,
                 arguments,
                 span,
-            } => self.check_call(callee, arguments, *span),
+            } => self.check_call_staged(callee, arguments, *span),
             Expr::MethodCall {
                 receiver,
                 method,
                 arguments,
                 span,
-            } => self.check_method_call(receiver, method, arguments, *span),
+            } => self.check_method_call_staged(receiver, method, arguments, *span),
             Expr::Index {
                 target,
                 index,
                 span,
-            } => self.check_index(target, index, *span),
+            } => (self.check_index(target, index, *span), ValueStage::Comptime),
         }
+    }
+
+    /// Type-checks an expression and returns its semantic `Type`.
+    ///
+    /// @param expr Expression AST node.
+    /// @return Inferred semantic `Type` (falls back to `Type::Void` after recording an error).
+    fn check_expr(&mut self, expr: &Expr) -> Type {
+        self.check_expr_staged(expr).0
     }
 
     /// Validates that an identifier exists and, if quantum, has not been moved or measured.
     ///
     /// @param name Variable identifier.
     /// @param span Source span of the identifier reference.
-    /// @return Binding's semantic `Type`.
-    fn check_identifier_read(&mut self, name: &str, span: Span) -> Type {
+    /// @return Binding's `(Type, ValueStage)`.
+    fn check_identifier_read_staged(&mut self, name: &str, span: Span) -> (Type, ValueStage) {
         let Some(binding) = self.lookup_binding(name).cloned() else {
             self.push_error(
                 SemanticErrorKind::UndefinedSymbol,
                 format!("Undefined identifier '{}'", name),
                 span,
             );
-            return Type::Void;
+            return (Type::Void, ValueStage::Comptime);
         };
 
         if binding.value_type.is_quantum_resource() {
@@ -500,7 +656,7 @@ impl TypeChecker {
             }
         }
 
-        binding.value_type
+        (binding.value_type, binding.stage)
     }
 
     /// Type-checks a homogeneous array literal `[e1, e2, ...]`.
@@ -512,7 +668,14 @@ impl TypeChecker {
         if elements.is_empty() {
             return Type::Array(Box::new(Type::Int));
         }
-        let mut elem_type = self.check_expr(&elements[0]);
+        let (mut elem_type, first_stage) = self.check_expr_staged(&elements[0]);
+        if first_stage == ValueStage::Runtime {
+            self.push_error(
+                SemanticErrorKind::StageMismatch,
+                "Runtime classical values cannot be stored in compile-time arrays",
+                elements[0].get_span(),
+            );
+        }
         if elem_type == Type::Qubit {
             // Packing distinct Qubits `[q0, q1, ...]` produces an affine `QRegister`,
             // moving ownership of each identifier and rejecting duplicate targets.
@@ -563,7 +726,14 @@ impl TypeChecker {
             );
         }
         for elem in &elements[1..] {
-            let next_ty = self.check_expr(elem);
+            let (next_ty, next_stage) = self.check_expr_staged(elem);
+            if next_stage == ValueStage::Runtime {
+                self.push_error(
+                    SemanticErrorKind::StageMismatch,
+                    "Runtime classical values cannot be stored in compile-time arrays",
+                    elem.get_span(),
+                );
+            }
             if let Some(widened) = elem_type.widen_with(&next_ty) {
                 elem_type = widened;
             } else {
@@ -580,65 +750,97 @@ impl TypeChecker {
         Type::Array(Box::new(elem_type))
     }
 
-    /// Type-checks unary `-` and `!` expressions.
+    /// Type-checks unary `-` and `!` expressions with stage propagation.
     ///
     /// @param op Unary operator.
     /// @param operand Operand expression.
     /// @param span Source span.
-    /// @return Result type.
-    fn check_unary(&mut self, op: UnaryOp, operand: &Expr, span: Span) -> Type {
-        let ty = self.check_expr(operand);
+    /// @return `(Type, ValueStage)` result pair.
+    fn check_unary_staged(&mut self, op: UnaryOp, operand: &Expr, span: Span) -> (Type, ValueStage) {
+        let (ty, stage) = self.check_expr_staged(operand);
         match op {
             UnaryOp::Negate => {
-                if !ty.is_numeric() {
+                if stage == ValueStage::Runtime {
+                    self.push_error(
+                        SemanticErrorKind::StageMismatch,
+                        "Unary '-' cannot be applied to a runtime classical value",
+                        span,
+                    );
+                } else if !ty.is_numeric() {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
                         format!("Unary '-' requires Int or Float, found {}", ty),
                         span,
                     );
                 }
-                ty
+                (ty, ValueStage::Comptime)
             }
             UnaryOp::Not => {
+                if ty == Type::Bit {
+                    return (Type::Bool, ValueStage::Runtime);
+                }
                 if ty != Type::Bool {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
-                        format!("Unary '!' requires Bool, found {}", ty),
+                        format!("Unary '!' requires Bool or Bit, found {}", ty),
                         span,
                     );
                 }
-                Type::Bool
+                (Type::Bool, stage)
             }
         }
     }
 
-    /// Type-checks binary arithmetic, comparison, and boolean expressions.
+    /// Type-checks binary arithmetic, comparison, and boolean expressions with stage propagation.
     ///
     /// @param op Binary operator.
     /// @param left Left operand expression.
     /// @param right Right operand expression.
     /// @param span Source span.
-    /// @return Result type.
-    fn check_binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr, span: Span) -> Type {
-        let lhs = self.check_expr(left);
-        let rhs = self.check_expr(right);
+    /// @return `(Type, ValueStage)` result pair.
+    fn check_binary_staged(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+    ) -> (Type, ValueStage) {
+        let (lhs, lhs_stage) = self.check_expr_staged(left);
+        let (rhs, rhs_stage) = self.check_expr_staged(right);
+        let combined_stage = lhs_stage.combine(rhs_stage);
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                if combined_stage == ValueStage::Runtime {
+                    self.push_error(
+                        SemanticErrorKind::StageMismatch,
+                        "Arithmetic operators require compile-time numeric operands, not runtime Bit values",
+                        span,
+                    );
+                    return (Type::Int, ValueStage::Runtime);
+                }
                 if !lhs.is_numeric() || !rhs.is_numeric() {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
                         format!("Arithmetic operator requires numeric operands, found {} and {}", lhs, rhs),
                         span,
                     );
-                    return Type::Float;
+                    return (Type::Float, ValueStage::Comptime);
                 }
                 if lhs == Type::Float || rhs == Type::Float {
-                    Type::Float
+                    (Type::Float, ValueStage::Comptime)
                 } else {
-                    Type::Int
+                    (Type::Int, ValueStage::Comptime)
                 }
             }
             BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
+                if combined_stage == ValueStage::Runtime {
+                    self.push_error(
+                        SemanticErrorKind::StageMismatch,
+                        "Ordering comparisons require compile-time numeric operands, not runtime Bit values",
+                        span,
+                    );
+                    return (Type::Bool, ValueStage::Runtime);
+                }
                 if !lhs.is_numeric() || !rhs.is_numeric() {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
@@ -646,9 +848,32 @@ impl TypeChecker {
                         span,
                     );
                 }
-                Type::Bool
+                (Type::Bool, ValueStage::Comptime)
             }
             BinaryOp::Eq | BinaryOp::Neq => {
+                if (lhs == Type::Bit && rhs == Type::Int) || (lhs == Type::Int && rhs == Type::Bit) {
+                    let int_expr = if lhs == Type::Int { left } else { right };
+                    let int_stage = if lhs == Type::Int { lhs_stage } else { rhs_stage };
+                    if int_stage == ValueStage::Runtime {
+                        self.push_error(
+                            SemanticErrorKind::StageMismatch,
+                            "Bit equality comparison requires a compile-time 0 or 1 operand",
+                            int_expr.get_span(),
+                        );
+                    } else if let Expr::IntLiteral { value, span: lit_span } = int_expr {
+                        if *value != 0 && *value != 1 {
+                            self.push_error(
+                                SemanticErrorKind::InvalidArguments,
+                                format!("Bit can only be compared with 0 or 1, found {}", value),
+                                *lit_span,
+                            );
+                        }
+                    }
+                    return (Type::Bool, ValueStage::Runtime);
+                }
+                if lhs == Type::Bit && rhs == Type::Bit {
+                    return (Type::Bool, ValueStage::Runtime);
+                }
                 if !lhs.is_compatible_with(&rhs) && !rhs.is_compatible_with(&lhs) {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
@@ -656,17 +881,88 @@ impl TypeChecker {
                         span,
                     );
                 }
-                Type::Bool
+                (Type::Bool, combined_stage)
             }
             BinaryOp::And | BinaryOp::Or => {
-                if lhs != Type::Bool || rhs != Type::Bool {
+                let lhs_ok = lhs == Type::Bool || lhs == Type::Bit;
+                let rhs_ok = rhs == Type::Bool || rhs == Type::Bit;
+                if !lhs_ok || !rhs_ok {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
-                        format!("Logical operator requires Bool operands, found {} and {}", lhs, rhs),
+                        format!("Logical operator requires Bool or Bit operands, found {} and {}", lhs, rhs),
                         span,
                     );
                 }
-                Type::Bool
+                let out_stage = if lhs == Type::Bit || rhs == Type::Bit {
+                    ValueStage::Runtime
+                } else {
+                    combined_stage
+                };
+                (Type::Bool, out_stage)
+            }
+        }
+    }
+
+    /// Type-checks direct calls: built-in constructors, quantum gates, `measure`, `measureBit`, `reset`, and `circuit`s.
+    ///
+    /// @param callee Function/gate/circuit identifier.
+    /// @param arguments Call arguments slice.
+    /// @param span Source span of the call.
+    /// @return `(Type, ValueStage)` result pair.
+    fn check_call_staged(
+        &mut self,
+        callee: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> (Type, ValueStage) {
+        match callee {
+            "measureBit" => {
+                if arguments.len() != 1 {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        format!("'measureBit' expects 1 Qubit argument, found {}", arguments.len()),
+                        span,
+                    );
+                    for arg in arguments {
+                        self.check_expr(arg.get_value());
+                    }
+                    return (Type::Bit, ValueStage::Runtime);
+                }
+                let arg_ty = self.check_expr(arguments[0].get_value());
+                if arg_ty != Type::Qubit {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!("measureBit(...) expects Qubit, found {}", arg_ty),
+                        arguments[0].get_span(),
+                    );
+                } else if let Expr::Identifier { name, .. } = arguments[0].get_value() {
+                    self.mark_consumed(name, ConsumptionReason::Measured, arguments[0].get_span());
+                }
+                (Type::Bit, ValueStage::Runtime)
+            }
+            "reset" => {
+                if arguments.len() != 1 {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        format!("'reset' expects 1 Qubit argument, found {}", arguments.len()),
+                        span,
+                    );
+                    for arg in arguments {
+                        self.check_expr(arg.get_value());
+                    }
+                    return (Type::Void, ValueStage::Comptime);
+                }
+                self.check_reset_target(arguments[0].get_value(), span);
+                (Type::Void, ValueStage::Comptime)
+            }
+            _ => {
+                let ty = self.check_call(callee, arguments, span);
+                let stage = if ty == Type::Bit {
+                    ValueStage::Runtime
+                } else {
+                    ValueStage::Comptime
+                };
+                (ty, stage)
             }
         }
     }
@@ -860,8 +1156,20 @@ impl TypeChecker {
             .zip(signature.param_types.iter())
             .enumerate()
         {
-            let actual = self.check_expr(arg.get_value());
-            if !actual.is_compatible_with(expected) {
+            let (actual, arg_stage) = self.check_expr_staged(arg.get_value());
+            if arg_stage == ValueStage::Runtime && *expected != Type::Bit {
+                self.push_error(
+                    SemanticErrorKind::StageMismatch,
+                    format!(
+                        "Argument {} to circuit '{}' requires compile-time {}, found runtime {}",
+                        index + 1,
+                        callee,
+                        expected,
+                        actual
+                    ),
+                    arg.get_span(),
+                );
+            } else if !actual.is_compatible_with(expected) {
                 self.push_error(
                     SemanticErrorKind::TypeMismatch,
                     format!(
@@ -888,6 +1196,52 @@ impl TypeChecker {
         }
 
         signature.return_type
+    }
+
+    /// Type-checks dot-operator method invocations and propagates evaluation stages.
+    ///
+    /// Special-cases `q.reset()` so a `Measured` qubit can be restored to `Available`
+    /// without triggering `UseAfterMeasure`, while still rejecting `Moved` qubits.
+    ///
+    /// @param receiver Receiver expression before `.`.
+    /// @param method Method name after `.`.
+    /// @param arguments Positional or named call arguments.
+    /// @param span Source span of the method call.
+    /// @return `(Type, ValueStage)` result pair.
+    fn check_method_call_staged(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> (Type, ValueStage) {
+        if method == "reset" {
+            if let Expr::Identifier { name, .. } = receiver {
+                if let Some(binding) = self.lookup_binding(name).cloned() {
+                    if binding.value_type == Type::Qubit {
+                        if !arguments.is_empty() {
+                            self.push_error(
+                                SemanticErrorKind::InvalidArguments,
+                                "Qubit.reset() takes 0 arguments",
+                                span,
+                            );
+                            for arg in arguments {
+                                self.check_expr(arg.get_value());
+                            }
+                        }
+                        self.check_reset_target(receiver, span);
+                        return (Type::Void, ValueStage::Comptime);
+                    }
+                }
+            }
+        }
+        let ty = self.check_method_call(receiver, method, arguments, span);
+        let stage = if ty == Type::Bit {
+            ValueStage::Runtime
+        } else {
+            ValueStage::Comptime
+        };
+        (ty, stage)
     }
 
     /// Type-checks dot-operator method invocations on `Graph`, `Array<T>`, and `QRegister`.
@@ -1577,6 +1931,24 @@ impl TypeChecker {
                 }
                 Type::Measurement
             }
+            "measureBit" => {
+                self.expect_positional_types(
+                    "QRegister.measureBit",
+                    arguments,
+                    &[Type::Int],
+                    span,
+                );
+                Type::Bit
+            }
+            "reset" => {
+                self.expect_positional_types(
+                    "QRegister.reset",
+                    arguments,
+                    &[Type::Int],
+                    span,
+                );
+                Type::Void
+            }
             _ => {
                 self.push_error(
                     SemanticErrorKind::UnknownMethod,
@@ -1682,6 +2054,29 @@ impl TypeChecker {
                     self.mark_consumed(name, ConsumptionReason::Measured, span);
                 }
                 Type::Measurement
+            }
+            "measureBit" => {
+                if !arguments.is_empty() {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        "Qubit.measureBit() takes 0 arguments",
+                        span,
+                    );
+                }
+                if let Expr::Identifier { name, .. } = receiver {
+                    self.mark_consumed(name, ConsumptionReason::Measured, span);
+                }
+                Type::Bit
+            }
+            "reset" => {
+                if !arguments.is_empty() {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        "Qubit.reset() takes 0 arguments",
+                        span,
+                    );
+                }
+                Type::Void
             }
             "measurePovm" => {
                 self.expect_positional_types("Qubit.measurePovm", arguments, &[Type::Povm], span);
@@ -2207,8 +2602,14 @@ impl TypeChecker {
     /// @return Element type (`Qubit` for `QRegister`, `T` for `Array<T>`).
     fn check_index(&mut self, target: &Expr, index: &Expr, span: Span) -> Type {
         let target_ty = self.check_expr(target);
-        let index_ty = self.check_expr(index);
-        if index_ty != Type::Int {
+        let (index_ty, index_stage) = self.check_expr_staged(index);
+        if index_stage == ValueStage::Runtime {
+            self.push_error(
+                SemanticErrorKind::StageMismatch,
+                "Index must be a compile-time Int, not a runtime measurement value",
+                index.get_span(),
+            );
+        } else if index_ty != Type::Int {
             self.push_error(
                 SemanticErrorKind::TypeMismatch,
                 format!("Index must be Int, found {}", index_ty),
@@ -2259,8 +2660,20 @@ impl TypeChecker {
             return;
         }
         for (idx, (arg, exp_ty)) in arguments.iter().zip(expected.iter()).enumerate() {
-            let actual = self.check_expr(arg.get_value());
-            if !actual.is_compatible_with(exp_ty) {
+            let (actual, arg_stage) = self.check_expr_staged(arg.get_value());
+            if arg_stage == ValueStage::Runtime && *exp_ty != Type::Bit {
+                self.push_error(
+                    SemanticErrorKind::StageMismatch,
+                    format!(
+                        "Argument {} of '{}' requires compile-time {}, found runtime {}",
+                        idx + 1,
+                        name,
+                        exp_ty,
+                        actual
+                    ),
+                    arg.get_span(),
+                );
+            } else if !actual.is_compatible_with(exp_ty) {
                 self.push_error(
                     SemanticErrorKind::TypeMismatch,
                     format!(
@@ -2293,7 +2706,7 @@ impl TypeChecker {
         let mut next_positional = 0usize;
 
         for arg in arguments {
-            let actual = self.check_expr(arg.get_value());
+            let (actual, arg_stage) = self.check_expr_staged(arg.get_value());
             let slot = if let Some(label) = arg.get_name() {
                 match spec.iter().position(|(param, _, _)| *param == label) {
                     Some(idx) => idx,
@@ -2333,7 +2746,16 @@ impl TypeChecker {
             }
             provided[slot] = true;
 
-            if !actual.is_compatible_with(&spec[slot].1) {
+            if arg_stage == ValueStage::Runtime && spec[slot].1 != Type::Bit {
+                self.push_error(
+                    SemanticErrorKind::StageMismatch,
+                    format!(
+                        "Argument '{}' of '{}' requires compile-time {}, found runtime {}",
+                        spec[slot].0, name, spec[slot].1, actual
+                    ),
+                    arg.get_span(),
+                );
+            } else if !actual.is_compatible_with(&spec[slot].1) {
                 self.push_error(
                     SemanticErrorKind::TypeMismatch,
                     format!(
@@ -2463,6 +2885,224 @@ impl TypeChecker {
         }
     }
 
+    /// Validates a `reset(q)` or `q.reset()` target, restoring `Measured` qubits to `Available`
+    /// while rejecting `Moved` qubits (upholding affine no-cloning).
+    ///
+    /// @param target Qubit expression to reset.
+    /// @param span Source span of the reset operation.
+    fn check_reset_target(&mut self, target: &Expr, span: Span) {
+        if let Expr::Identifier { name, span: id_span } = target {
+            let Some(binding) = self.lookup_binding(name).cloned() else {
+                self.push_error(
+                    SemanticErrorKind::UndefinedSymbol,
+                    format!("Undefined identifier '{}'", name),
+                    *id_span,
+                );
+                return;
+            };
+            if binding.value_type != Type::Qubit {
+                self.push_error(
+                    SemanticErrorKind::TypeMismatch,
+                    format!("reset(...) expects Qubit, found {}", binding.value_type),
+                    *id_span,
+                );
+                return;
+            }
+            match &binding.ownership {
+                OwnershipState::Available
+                | OwnershipState::Consumed {
+                    reason: ConsumptionReason::Measured,
+                    ..
+                } => {
+                    self.mark_available(name);
+                }
+                OwnershipState::Consumed {
+                    reason: ConsumptionReason::Moved { target: moved_to },
+                    at,
+                } => {
+                    self.push_error(
+                        SemanticErrorKind::NoCloningViolation,
+                        format!(
+                            "No-cloning violation: cannot reset qubit '{}' because it was moved into '{}' at {}",
+                            name, moved_to, at
+                        ),
+                        span,
+                    );
+                }
+                OwnershipState::Consumed {
+                    reason: ConsumptionReason::ConsumedByCircuit { circuit_name },
+                    at,
+                } => {
+                    self.push_error(
+                        SemanticErrorKind::UseAfterMeasure,
+                        format!(
+                            "Cannot reset qubit '{}' because it was consumed by circuit '{}' at {}",
+                            name, circuit_name, at
+                        ),
+                        span,
+                    );
+                }
+            }
+            return;
+        }
+
+        let target_ty = self.check_expr(target);
+        if target_ty != Type::Qubit {
+            self.push_error(
+                SemanticErrorKind::TypeMismatch,
+                format!("reset(...) expects Qubit, found {}", target_ty),
+                target.get_span(),
+            );
+        }
+    }
+
+    /// Captures the ownership state of every quantum resource across all active scopes.
+    ///
+    /// @return Vector of `(scope_index, var_name, OwnershipState)` entries.
+    fn snapshot_quantum_ownership(&self) -> Vec<(usize, String, OwnershipState)> {
+        let mut snapshot = Vec::new();
+        for (scope_idx, frame) in self.scopes.iter().enumerate() {
+            for (name, binding) in frame {
+                if binding.value_type.is_quantum_resource() {
+                    snapshot.push((scope_idx, name.clone(), binding.ownership.clone()));
+                }
+            }
+        }
+        snapshot.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        snapshot
+    }
+
+    /// Restores quantum ownership states from a previously captured snapshot.
+    ///
+    /// @param snapshot Snapshot captured via `snapshot_quantum_ownership`.
+    fn restore_quantum_ownership(&mut self, snapshot: &[(usize, String, OwnershipState)]) {
+        for (scope_idx, name, state) in snapshot {
+            if let Some(frame) = self.scopes.get_mut(*scope_idx) {
+                if let Some(binding) = frame.get_mut(name) {
+                    binding.ownership = state.clone();
+                }
+            }
+        }
+    }
+
+    /// Checks whether two ownership states represent the same affine availability class.
+    ///
+    /// @param lhs First branch ownership state.
+    /// @param rhs Second branch ownership state.
+    /// @return `true` when both branches leave the quantum variable in compatible states.
+    fn ownership_states_match(lhs: &OwnershipState, rhs: &OwnershipState) -> bool {
+        match (lhs, rhs) {
+            (OwnershipState::Available, OwnershipState::Available) => true,
+            (
+                OwnershipState::Consumed {
+                    reason: ConsumptionReason::Measured,
+                    ..
+                },
+                OwnershipState::Consumed {
+                    reason: ConsumptionReason::Measured,
+                    ..
+                },
+            ) => true,
+            (
+                OwnershipState::Consumed {
+                    reason: ConsumptionReason::Moved { .. },
+                    ..
+                },
+                OwnershipState::Consumed {
+                    reason: ConsumptionReason::Moved { .. },
+                    ..
+                },
+            ) => true,
+            (
+                OwnershipState::Consumed {
+                    reason: ConsumptionReason::ConsumedByCircuit { .. },
+                    ..
+                },
+                OwnershipState::Consumed {
+                    reason: ConsumptionReason::ConsumedByCircuit { .. },
+                    ..
+                },
+            ) => true,
+            _ => false,
+        }
+    }
+
+    /// Formats a human-readable label for an ownership state in branch mismatch diagnostics.
+    ///
+    /// @param state Ownership state to describe.
+    /// @return Short state label string.
+    fn format_ownership_label(state: &OwnershipState) -> &'static str {
+        match state {
+            OwnershipState::Available => "Available",
+            OwnershipState::Consumed {
+                reason: ConsumptionReason::Measured,
+                ..
+            } => "Consumed (Measured)",
+            OwnershipState::Consumed {
+                reason: ConsumptionReason::Moved { .. },
+                ..
+            } => "Consumed (Moved)",
+            OwnershipState::Consumed {
+                reason: ConsumptionReason::ConsumedByCircuit { .. },
+                ..
+            } => "Consumed (ByCircuit)",
+        }
+    }
+
+    /// Verifies that every outer quantum variable ends in identical ownership state across both branches of a runtime `if`.
+    ///
+    /// @param then_snap Ownership snapshot after checking `then` branch.
+    /// @param else_snap Ownership snapshot after checking `else` branch.
+    /// @param span Source span of the `if` statement.
+    fn verify_balanced_branches(
+        &mut self,
+        then_snap: &[(usize, String, OwnershipState)],
+        else_snap: &[(usize, String, OwnershipState)],
+        span: Span,
+    ) {
+        for ((_, name, then_state), (_, _, else_state)) in then_snap.iter().zip(else_snap.iter()) {
+            if !Self::ownership_states_match(then_state, else_state) {
+                self.push_error(
+                    SemanticErrorKind::BranchOwnershipMismatch,
+                    format!(
+                        "Branch ownership divergence for quantum variable '{}': 'then' branch leaves it {} while 'else' branch leaves it {}",
+                        name,
+                        Self::format_ownership_label(then_state),
+                        Self::format_ownership_label(else_state)
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+
+    /// Verifies that a runtime `while` loop body preserves the entry ownership state of every outer quantum variable.
+    ///
+    /// @param pre_snap Ownership snapshot before loop entry.
+    /// @param post_snap Ownership snapshot after one execution of loop body.
+    /// @param span Source span of the `while` statement.
+    fn verify_while_loop_invariant(
+        &mut self,
+        pre_snap: &[(usize, String, OwnershipState)],
+        post_snap: &[(usize, String, OwnershipState)],
+        span: Span,
+    ) {
+        for ((_, name, pre_state), (_, _, post_state)) in pre_snap.iter().zip(post_snap.iter()) {
+            if !Self::ownership_states_match(pre_state, post_state) {
+                self.push_error(
+                    SemanticErrorKind::BranchOwnershipMismatch,
+                    format!(
+                        "While loop ownership divergence for quantum variable '{}': enters loop as {} but body exits as {} (reset or re-measure before loop exit)",
+                        name,
+                        Self::format_ownership_label(pre_state),
+                        Self::format_ownership_label(post_state)
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+
     /// Pushes a new nested lexical scope frame.
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
@@ -2473,17 +3113,32 @@ impl TypeChecker {
         self.scopes.pop();
     }
 
-    /// Inserts a fresh available binding into the innermost lexical scope.
+    /// Inserts a fresh available binding into the innermost lexical scope with inferred default stage.
     ///
     /// @param name Variable identifier.
     /// @param value_type Static type of the binding.
     fn define_binding(&mut self, name: String, value_type: Type) {
+        let stage = if value_type == Type::Bit {
+            ValueStage::Runtime
+        } else {
+            ValueStage::Comptime
+        };
+        self.define_binding_with_stage(name, value_type, stage);
+    }
+
+    /// Inserts a fresh available binding with an explicit `ValueStage`.
+    ///
+    /// @param name Variable identifier.
+    /// @param value_type Static type of the binding.
+    /// @param stage Evaluation stage (`Comptime` or `Runtime`).
+    fn define_binding_with_stage(&mut self, name: String, value_type: Type, stage: ValueStage) {
         if let Some(frame) = self.scopes.last_mut() {
             frame.insert(
                 name,
                 Binding {
                     value_type,
                     ownership: OwnershipState::Available,
+                    stage,
                 },
             );
         }
@@ -2511,6 +3166,18 @@ impl TypeChecker {
         for frame in self.scopes.iter_mut().rev() {
             if let Some(binding) = frame.get_mut(name) {
                 binding.ownership = OwnershipState::Consumed { reason, at: span };
+                return;
+            }
+        }
+    }
+
+    /// Restores the innermost visible binding named `name` back to `OwnershipState::Available`.
+    ///
+    /// @param name Variable identifier to restore (used by `reset`).
+    fn mark_available(&mut self, name: &str) {
+        for frame in self.scopes.iter_mut().rev() {
+            if let Some(binding) = frame.get_mut(name) {
+                binding.ownership = OwnershipState::Available;
                 return;
             }
         }

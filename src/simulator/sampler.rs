@@ -8,7 +8,9 @@
 //! @depends ir::circuit, simulator::statevector, std::collections::BTreeMap
 
 use crate::ir::circuit::{Circuit, Readout, ReadoutKind};
-use crate::simulator::density::{DensityState, MAX_AUTO_ENTROPY_DIM};
+use crate::simulator::density::{
+    DensityState, MAX_AUTO_ENTROPY_DIM, MAX_DENSITY_SIMULATION_QUBITS,
+};
 use crate::simulator::statevector::Statevector;
 use std::collections::BTreeMap;
 
@@ -192,7 +194,7 @@ impl ReadoutOutcome {
     }
 }
 
-/// Complete simulation report for a compiled `Circuit` (pure statevector or noisy density matrix).
+/// Complete simulation report for a compiled `Circuit` (pure statevector, dynamic, or noisy density matrix).
 #[derive(Debug, Clone)]
 pub struct SimulationReport {
     num_qubits: usize,
@@ -202,6 +204,7 @@ pub struct SimulationReport {
     seed: u64,
     norm_squared: f64,
     is_noisy: bool,
+    is_dynamic: bool,
     purity: f64,
     von_neumann_entropy: Option<f64>,
     outcomes: Vec<ReadoutOutcome>,
@@ -257,6 +260,13 @@ impl SimulationReport {
         self.is_noisy
     }
 
+    /// Returns `true` if the circuit contains mid-circuit measurement, reset, or runtime classical feedback.
+    ///
+    /// @return Whether dynamic mid-circuit feedback was executed.
+    pub fn is_dynamic(&self) -> bool {
+        self.is_dynamic
+    }
+
     /// Returns final quantum state purity $\operatorname{Tr}(\rho^2) \in [1/d, 1]$ ($1.0$ for pure states).
     ///
     /// @return Purity scalar.
@@ -288,7 +298,7 @@ impl SimulationReport {
         };
         let mut out = String::from("{");
         out.push_str(&format!(
-            "\"numQubits\":{},\"gateCount\":{},\"depth\":{},\"shots\":{},\"seed\":{},\"normSquared\":{:.12},\"isNoisy\":{},\"purity\":{:.12},\"vonNeumannEntropy\":{},\"outcomes\":[",
+            "\"numQubits\":{},\"gateCount\":{},\"depth\":{},\"shots\":{},\"seed\":{},\"normSquared\":{:.12},\"isNoisy\":{},\"isDynamic\":{},\"purity\":{:.12},\"vonNeumannEntropy\":{},\"outcomes\":[",
             self.num_qubits,
             self.gate_count,
             self.depth,
@@ -296,6 +306,7 @@ impl SimulationReport {
             self.seed,
             self.norm_squared,
             self.is_noisy,
+            self.is_dynamic,
             self.purity,
             entropy_json
         ));
@@ -323,8 +334,36 @@ pub fn run_simulation(
 ) -> Result<SimulationReport, String> {
     let mut sampler = Sampler::from_seed(seed);
     let mut outcomes = Vec::with_capacity(circuit.get_readouts().len());
+    let is_dynamic = circuit.is_dynamic();
+    let is_noisy = circuit.is_noisy();
 
-    if circuit.is_noisy() {
+    if is_dynamic && !is_noisy && circuit.get_num_qubits() > MAX_DENSITY_SIMULATION_QUBITS {
+        let trajectory = Statevector::simulate_dynamic_shots(circuit, shots, seed)?;
+        for (idx, readout) in circuit.get_readouts().iter().enumerate() {
+            let probs = trajectory.get_readout_probabilities(idx);
+            let counts = trajectory
+                .get_readout_counts()
+                .get(idx)
+                .cloned()
+                .unwrap_or_default();
+            outcomes.push(build_readout_outcome_with_counts(readout, probs, counts));
+        }
+        return Ok(SimulationReport {
+            num_qubits: circuit.get_num_qubits(),
+            gate_count: circuit.get_gates().len(),
+            depth: circuit.compute_depth(),
+            shots,
+            seed,
+            norm_squared: 1.0,
+            is_noisy: false,
+            is_dynamic: true,
+            purity: 1.0,
+            von_neumann_entropy: None,
+            outcomes,
+        });
+    }
+
+    if is_noisy || is_dynamic {
         let rho = DensityState::simulate(circuit)?;
         for readout in circuit.get_readouts() {
             let probs = match readout.get_kind() {
@@ -347,7 +386,8 @@ pub fn run_simulation(
             shots,
             seed,
             norm_squared: rho.get_trace(),
-            is_noisy: true,
+            is_noisy,
+            is_dynamic,
             purity: rho.get_purity(),
             von_neumann_entropy: entropy,
             outcomes,
@@ -373,6 +413,7 @@ pub fn run_simulation(
         seed,
         norm_squared: state.get_norm_squared(),
         is_noisy: false,
+        is_dynamic: false,
         purity: 1.0,
         von_neumann_entropy: Some(0.0),
         outcomes,
@@ -393,6 +434,20 @@ fn build_readout_outcome(
     sampler: &mut Sampler,
 ) -> ReadoutOutcome {
     let counts = sampler.sample_counts(&probabilities, shots);
+    build_readout_outcome_with_counts(readout, probabilities, counts)
+}
+
+/// Constructs a `ReadoutOutcome` from precomputed probability and shot-count histograms.
+///
+/// @param readout Measurement descriptor.
+/// @param probabilities Exact or empirical outcome probabilities.
+/// @param counts Observed shot histogram keyed by outcome index.
+/// @return Populated `ReadoutOutcome`.
+fn build_readout_outcome_with_counts(
+    readout: &Readout,
+    probabilities: Vec<f64>,
+    counts: BTreeMap<usize, usize>,
+) -> ReadoutOutcome {
 
     let (most_likely_state, most_likely_probability) = probabilities
         .iter()

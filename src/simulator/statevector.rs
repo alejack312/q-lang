@@ -7,16 +7,71 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends ir::circuit, simulator::complex, std::f64::consts::FRAC_1_SQRT_2
 
-use crate::ir::circuit::{Amplitude, Circuit, Gate, QubitId};
+use crate::ir::circuit::{Amplitude, Circuit, Gate, Op, QubitId, ReadoutKind};
 use crate::qit::matrix::Matrix;
 use crate::simulator::complex::Complex;
 use crate::simulator::density::{
     build_qubit_mask, evaluate_povm_on_reduced, scatter_big_endian, DensityState,
 };
+use crate::simulator::sampler::Sampler;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// Default safety cap on simulated qubit count (22 qubits = 64 MiB contiguous RAM).
 pub const MAX_SIMULATION_QUBITS: usize = 22;
+
+/// Empirical summary produced by per-shot projective trajectory simulation of a dynamic circuit.
+#[derive(Debug, Clone)]
+pub struct DynamicTrajectorySummary {
+    shots: usize,
+    cbit_counts: BTreeMap<Vec<u8>, usize>,
+    readout_counts: Vec<BTreeMap<usize, usize>>,
+    readout_dims: Vec<usize>,
+}
+
+impl DynamicTrajectorySummary {
+    /// Returns the total number of simulated trajectory shots.
+    ///
+    /// @return Shot count.
+    pub fn get_shots(&self) -> usize {
+        self.shots
+    }
+
+    /// Returns the empirical histogram over final classical bit assignments (`c[0..k]`).
+    ///
+    /// @return Reference to map from classical bit vector to observed shot count.
+    pub fn get_cbit_counts(&self) -> &BTreeMap<Vec<u8>, usize> {
+        &self.cbit_counts
+    }
+
+    /// Returns per-readout empirical outcome histograms aligned with `circuit.get_readouts()`.
+    ///
+    /// @return Slice of readout outcome count maps.
+    pub fn get_readout_counts(&self) -> &[BTreeMap<usize, usize>] {
+        &self.readout_counts
+    }
+
+    /// Computes empirical outcome probabilities for readout `index`.
+    ///
+    /// @param index Zero-based readout index matching `circuit.get_readouts()`.
+    /// @return Vector of empirical probabilities summing to ~1.0.
+    pub fn get_readout_probabilities(&self, index: usize) -> Vec<f64> {
+        let dim = self.readout_dims.get(index).copied().unwrap_or(0);
+        let mut probs = vec![0.0f64; dim];
+        if self.shots == 0 {
+            return probs;
+        }
+        let inv = 1.0 / (self.shots as f64);
+        if let Some(counts) = self.readout_counts.get(index) {
+            for (&outcome, &count) in counts {
+                if let Some(slot) = probs.get_mut(outcome) {
+                    *slot = (count as f64) * inv;
+                }
+            }
+        }
+        probs
+    }
+}
 
 /// Contiguous $2^n$-dimensional quantum statevector $|\psi\rangle$.
 #[derive(Debug, Clone)]
@@ -48,16 +103,193 @@ impl Statevector {
         })
     }
 
-    /// Simulates every gate of `circuit` starting from $|0\dots 0\rangle$.
+    /// Simulates every gate of a static unitary `circuit` starting from $|0\dots 0\rangle$.
     ///
     /// @param circuit Core Quantum IR `Circuit` to execute.
-    /// @return Final `Statevector` or `Err(String)` on invalid qubit bounds or capacity limits.
+    /// @return Final `Statevector` or `Err(String)` if dynamic/noisy or exceeding capacity limits.
     pub fn simulate(circuit: &Circuit) -> Result<Self, String> {
+        if circuit.is_dynamic() {
+            return Err(
+                "Circuit contains dynamic mid-circuit operations; use Statevector::simulate_dynamic_shot(s) or DensityState::simulate"
+                    .to_string(),
+            );
+        }
         let mut state = Self::new(circuit.get_num_qubits())?;
         for gate in circuit.get_gates() {
             state.apply_gate(gate)?;
         }
         Ok(state)
+    }
+
+    /// Simulates a single projective quantum trajectory of a dynamic `circuit` using `sampler`.
+    ///
+    /// @param circuit Core Quantum IR `Circuit` (static or dynamic).
+    /// @param sampler Deterministic PRNG used for mid-circuit measurement collapses.
+    /// @return `(final_statevector, final_cbits)` tuple or `Err(String)`.
+    pub fn simulate_dynamic_shot(
+        circuit: &Circuit,
+        sampler: &mut Sampler,
+    ) -> Result<(Self, Vec<u8>), String> {
+        let mut state = Self::new(circuit.get_num_qubits())?;
+        let mut cbits = vec![0u8; circuit.get_num_cbits()];
+        state.execute_ops(circuit.get_ops(), &mut cbits, sampler)?;
+        Ok((state, cbits))
+    }
+
+    /// Simulates `shots` independent projective trajectories of `circuit`, accumulating empirical
+    /// classical-bit and terminal-readout histograms in $O(2^n)$ memory.
+    ///
+    /// @param circuit Core Quantum IR `Circuit` (unitary + mid-circuit feedback).
+    /// @param shots Number of independent trajectory shots to execute.
+    /// @param seed Deterministic RNG seed.
+    /// @return `DynamicTrajectorySummary` or `Err(String)` on simulation failure.
+    pub fn simulate_dynamic_shots(
+        circuit: &Circuit,
+        shots: usize,
+        seed: u64,
+    ) -> Result<DynamicTrajectorySummary, String> {
+        let mut sampler = Sampler::from_seed(seed);
+        let mut cbit_counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let readouts = circuit.get_readouts();
+        let mut readout_counts: Vec<BTreeMap<usize, usize>> =
+            vec![BTreeMap::new(); readouts.len()];
+        let readout_dims: Vec<usize> = readouts
+            .iter()
+            .map(|r| match r.get_kind() {
+                ReadoutKind::Povm { effects, .. } => effects.len(),
+                _ => 1usize << r.get_qubits().len(),
+            })
+            .collect();
+
+        for _ in 0..shots {
+            let (state, cbits) = Self::simulate_dynamic_shot(circuit, &mut sampler)?;
+            *cbit_counts.entry(cbits).or_insert(0) += 1;
+
+            for (idx, readout) in readouts.iter().enumerate() {
+                let probs = match readout.get_kind() {
+                    ReadoutKind::Povm {
+                        dimension, effects, ..
+                    } => state.get_povm_probabilities(readout.get_qubits(), *dimension, effects)?,
+                    _ => state.get_marginal_probabilities(readout.get_qubits()),
+                };
+                let sampled = sampler.sample_counts(&probs, 1);
+                if let Some((&outcome, _)) = sampled.iter().next() {
+                    *readout_counts[idx].entry(outcome).or_insert(0) += 1;
+                }
+            }
+        }
+
+        Ok(DynamicTrajectorySummary {
+            shots,
+            cbit_counts,
+            readout_counts,
+            readout_dims,
+        })
+    }
+
+    /// Performs a projective computational-basis measurement on `qubit`, collapsing and renormalizing `self`.
+    ///
+    /// @param qubit Target `QubitId` to measure.
+    /// @param sampler Deterministic PRNG sampling according to the Born rule.
+    /// @return Measured classical bit outcome (`0` or `1`).
+    pub fn measure_qubit(&mut self, qubit: QubitId, sampler: &mut Sampler) -> u8 {
+        let mask = 1usize << qubit.get_index();
+        let mut p0 = 0.0f64;
+        let mut p1 = 0.0f64;
+        for (idx, amp) in self.amplitudes.iter().enumerate() {
+            let prob = amp.norm_sq();
+            if (idx & mask) != 0 {
+                p1 += prob;
+            } else {
+                p0 += prob;
+            }
+        }
+
+        let u = sampler.next_unit_f64();
+        let outcome = if p1 <= 1e-15 {
+            0u8
+        } else if p0 <= 1e-15 {
+            1u8
+        } else if u < p1 / (p0 + p1) {
+            1u8
+        } else {
+            0u8
+        };
+
+        let norm = if outcome == 1 { p1.sqrt() } else { p0.sqrt() };
+        let inv_norm = if norm > 0.0 { 1.0 / norm } else { 0.0 };
+        let want_set = outcome != 0;
+        for (idx, amp) in self.amplitudes.iter_mut().enumerate() {
+            if ((idx & mask) != 0) == want_set {
+                *amp = Complex::new(amp.get_re() * inv_norm, amp.get_im() * inv_norm);
+            } else {
+                *amp = Complex::ZERO;
+            }
+        }
+        outcome
+    }
+
+    /// Actively resets `qubit` to $|0\rangle$ by projective measurement followed by conditional $X$.
+    ///
+    /// @param qubit Target `QubitId` to reset.
+    /// @param sampler Deterministic PRNG used for projective collapse.
+    pub fn reset_qubit(&mut self, qubit: QubitId, sampler: &mut Sampler) {
+        let outcome = self.measure_qubit(qubit, sampler);
+        if outcome == 1 {
+            self.apply_single_qubit(
+                qubit,
+                [Complex::ZERO, Complex::ONE, Complex::ONE, Complex::ZERO],
+            );
+        }
+    }
+
+    /// Executes a sequence of structured IR `Op` instructions on one trajectory statevector.
+    ///
+    /// @param ops Slice of `Op` instructions to execute.
+    /// @param cbits Mutable classical bit register indexed by `CBitId`.
+    /// @param sampler Deterministic PRNG for mid-circuit collapses.
+    /// @return `Ok(())` or `Err(String)` on invalid gate execution.
+    pub fn execute_ops(
+        &mut self,
+        ops: &[Op],
+        cbits: &mut [u8],
+        sampler: &mut Sampler,
+    ) -> Result<(), String> {
+        for op in ops {
+            match op {
+                Op::Gate(gate) => self.apply_gate(gate)?,
+                Op::MeasureBit { qubit, target } => {
+                    let bit = self.measure_qubit(*qubit, sampler);
+                    if let Some(slot) = cbits.get_mut(target.get_index()) {
+                        *slot = bit;
+                    }
+                }
+                Op::Reset(qubit) => self.reset_qubit(*qubit, sampler),
+                Op::IfBit {
+                    condition,
+                    then_ops,
+                    else_ops,
+                } => {
+                    if condition.evaluate(cbits) {
+                        self.execute_ops(then_ops, cbits, sampler)?;
+                    } else {
+                        self.execute_ops(else_ops, cbits, sampler)?;
+                    }
+                }
+                Op::WhileBit {
+                    condition,
+                    max_iterations,
+                    body,
+                } => {
+                    let mut iters = 0usize;
+                    while condition.evaluate(cbits) && iters < *max_iterations {
+                        self.execute_ops(body, cbits, sampler)?;
+                        iters += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns the number of qubits represented by this statevector.
@@ -496,6 +728,43 @@ pub fn verify_circuit_equivalence(
             "Qubit count mismatch: unoptimized has {}, optimized has {}",
             unoptimized.get_num_qubits(),
             optimized.get_num_qubits()
+        ));
+    }
+    if unoptimized.is_dynamic() || optimized.is_dynamic() {
+        let ens_a = DensityState::simulate_ensemble(unoptimized)?;
+        let ens_b = DensityState::simulate_ensemble(optimized)?;
+        let frob_tol = tolerance.sqrt().max(tolerance);
+        let zero_state = DensityState::zeros(unoptimized.get_num_qubits())?;
+
+        let all_keys: BTreeSet<&Vec<u8>> = ens_a.keys().chain(ens_b.keys()).collect();
+        let mut max_branch_frob = 0.0f64;
+        let mut rho_a = DensityState::zeros(unoptimized.get_num_qubits())?;
+        let mut rho_b = DensityState::zeros(optimized.get_num_qubits())?;
+
+        for key in all_keys {
+            let sub_a = ens_a.get(key).unwrap_or(&zero_state);
+            let sub_b = ens_b.get(key).unwrap_or(&zero_state);
+            let dist = sub_a.frobenius_distance(sub_b)?;
+            if dist > max_branch_frob {
+                max_branch_frob = dist;
+            }
+            rho_a.accumulate(sub_a);
+            rho_b.accumulate(sub_b);
+        }
+
+        let marginal_frob = rho_a.frobenius_distance(&rho_b)?;
+        if max_branch_frob <= frob_tol && marginal_frob <= frob_tol {
+            if rho_a.get_dim() <= 64 {
+                let dm_a = rho_a.to_density_matrix()?;
+                let dm_b = rho_b.to_density_matrix()?;
+                let fid = dm_a.fidelity(&dm_b)?;
+                return Ok(fid.clamp(0.0, 1.0));
+            }
+            return Ok((1.0 - marginal_frob).clamp(0.0, 1.0));
+        }
+        return Err(format!(
+            "Dynamic circuit equivalence failed: max branch Frobenius = {:.12e}, marginal Frobenius = {:.12e} (tolerance = {:e})",
+            max_branch_frob, marginal_frob, tolerance
         ));
     }
     if unoptimized.is_noisy() || optimized.is_noisy() {

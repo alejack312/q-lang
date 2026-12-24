@@ -8,7 +8,7 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends ir::circuit, std::collections::BTreeSet
 
-use crate::ir::circuit::{Circuit, Gate, QubitId};
+use crate::ir::circuit::{Circuit, ClassicalExpr, Gate, Op, QubitId};
 use std::collections::BTreeSet;
 
 /// Emits an OpenQASM 3.0 program representing `circuit`.
@@ -25,18 +25,25 @@ pub fn emit_openqasm3(circuit: &Circuit) -> String {
     ));
 
     // Declare opaque custom gate signatures for any high-level synthesized blocks.
-    let custom_blocks = collect_custom_block_signatures(circuit.get_gates());
+    let custom_blocks = collect_custom_block_signatures(circuit.get_ops());
     if !custom_blocks.is_empty() {
         out.push_str("// Synthesized high-level unitary / state-prep operator declarations\n");
         for (label, arity) in &custom_blocks {
             let params: Vec<String> = (0..*arity).map(|i| format!("a{}", i)).collect();
-            out.push_str(&format!("gate {} {} {{ }}\n", sanitize_qasm_ident(label), params.join(", ")));
+            out.push_str(&format!(
+                "gate {} {} {{ }}\n",
+                sanitize_qasm_ident(label),
+                params.join(", ")
+            ));
         }
         out.push('\n');
     }
 
     if circuit.get_num_qubits() > 0 {
         out.push_str(&format!("qubit[{}] q;\n", circuit.get_num_qubits()));
+    }
+    if circuit.get_num_cbits() > 0 {
+        out.push_str(&format!("bit[{}] c;\n", circuit.get_num_cbits()));
     }
     for readout in circuit.get_readouts() {
         match readout.get_kind() {
@@ -60,10 +67,7 @@ pub fn emit_openqasm3(circuit: &Circuit) -> String {
     }
     out.push('\n');
 
-    for gate in circuit.get_gates() {
-        out.push_str(&format_gate_qasm(gate));
-        out.push('\n');
-    }
+    emit_ops_qasm(circuit.get_ops(), 0, &mut out);
 
     if !circuit.get_readouts().is_empty() {
         out.push('\n');
@@ -96,22 +100,138 @@ pub fn emit_openqasm3(circuit: &Circuit) -> String {
     out
 }
 
-/// Collects unique `(label, qubit_arity)` pairs for `StatePrep` and `UnitaryMatrix` IR ops.
+/// Emits structured IR operations recursively into OpenQASM 3.0 with `indent` leading spaces.
 ///
-/// @param gates Circuit gate slice.
+/// @param ops Slice of `Op` instructions.
+/// @param indent Leading space count for block indentation.
+/// @param out Destination QASM string buffer.
+fn emit_ops_qasm(ops: &[Op], indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    for op in ops {
+        match op {
+            Op::Gate(gate) => {
+                out.push_str(&pad);
+                out.push_str(&format_gate_qasm(gate));
+                out.push('\n');
+            }
+            Op::MeasureBit { qubit, target } => {
+                out.push_str(&format!("{}{} = measure {};\n", pad, target, qubit));
+            }
+            Op::Reset(qubit) => {
+                out.push_str(&format!("{}reset {};\n", pad, qubit));
+            }
+            Op::IfBit {
+                condition,
+                then_ops,
+                else_ops,
+            } => {
+                out.push_str(&format!(
+                    "{}if ({}) {{\n",
+                    pad,
+                    format_classical_expr(condition)
+                ));
+                emit_ops_qasm(then_ops, indent + 4, out);
+                if else_ops.is_empty() {
+                    out.push_str(&format!("{}}}\n", pad));
+                } else {
+                    out.push_str(&format!("{}}} else {{\n", pad));
+                    emit_ops_qasm(else_ops, indent + 4, out);
+                    out.push_str(&format!("{}}}\n", pad));
+                }
+            }
+            Op::WhileBit {
+                condition,
+                max_iterations,
+                body,
+            } => {
+                out.push_str(&format!(
+                    "{}// bounded repeat-until-success loop (max_iterations: {})\n",
+                    pad, max_iterations
+                ));
+                out.push_str(&format!(
+                    "{}while ({}) {{\n",
+                    pad,
+                    format_classical_expr(condition)
+                ));
+                emit_ops_qasm(body, indent + 4, out);
+                out.push_str(&format!("{}}}\n", pad));
+            }
+        }
+    }
+}
+
+/// Formats a runtime `ClassicalExpr` into an OpenQASM 3.0 boolean condition expression.
+///
+/// @param expr Classical condition AST.
+/// @return OpenQASM 3.0 condition string.
+fn format_classical_expr(expr: &ClassicalExpr) -> String {
+    match expr {
+        ClassicalExpr::Bit(id) => format!("{} == 1", id),
+        ClassicalExpr::Eq(id, val) => format!("{} == {}", id, val),
+        ClassicalExpr::Not(inner) => match inner.as_ref() {
+            ClassicalExpr::Eq(id, val) => format!("{} != {}", id, val),
+            ClassicalExpr::Bit(id) => format!("{} == 0", id),
+            other => format!("!({})", format_classical_expr(other)),
+        },
+        ClassicalExpr::And(lhs, rhs) => format!(
+            "{} && {}",
+            format_classical_subexpr(lhs),
+            format_classical_subexpr(rhs)
+        ),
+        ClassicalExpr::Or(lhs, rhs) => format!(
+            "{} || {}",
+            format_classical_subexpr(lhs),
+            format_classical_subexpr(rhs)
+        ),
+    }
+}
+
+/// Formats a child `ClassicalExpr`, parenthesizing compound logical sub-expressions when needed.
+///
+/// @param expr Child expression.
+/// @return Parenthesized or atomic OpenQASM 3.0 condition string.
+fn format_classical_subexpr(expr: &ClassicalExpr) -> String {
+    match expr {
+        ClassicalExpr::And(_, _) | ClassicalExpr::Or(_, _) => {
+            format!("({})", format_classical_expr(expr))
+        }
+        _ => format_classical_expr(expr),
+    }
+}
+
+/// Collects unique `(label, qubit_arity)` pairs for `StatePrep` and `UnitaryMatrix` IR ops recursively.
+///
+/// @param ops Circuit operation slice.
 /// @return Sorted deduplicated set of custom block declarations.
-fn collect_custom_block_signatures(gates: &[Gate]) -> BTreeSet<(String, usize)> {
+fn collect_custom_block_signatures(ops: &[Op]) -> BTreeSet<(String, usize)> {
     let mut signatures = BTreeSet::new();
-    for gate in gates {
-        match gate {
-            Gate::StatePrep { label, qubits, .. }
-            | Gate::UnitaryMatrix { label, qubits, .. } => {
+    collect_custom_block_signatures_into(ops, &mut signatures);
+    signatures
+}
+
+/// Recursively populates `signatures` with custom block declarations inside `ops`.
+///
+/// @param ops Structured operation slice.
+/// @param signatures Accumulator set of `(label, arity)` pairs.
+fn collect_custom_block_signatures_into(ops: &[Op], signatures: &mut BTreeSet<(String, usize)>) {
+    for op in ops {
+        match op {
+            Op::Gate(Gate::StatePrep { label, qubits, .. })
+            | Op::Gate(Gate::UnitaryMatrix { label, qubits, .. }) => {
                 signatures.insert((label.clone(), qubits.len()));
+            }
+            Op::IfBit {
+                then_ops, else_ops, ..
+            } => {
+                collect_custom_block_signatures_into(then_ops, signatures);
+                collect_custom_block_signatures_into(else_ops, signatures);
+            }
+            Op::WhileBit { body, .. } => {
+                collect_custom_block_signatures_into(body, signatures);
             }
             _ => {}
         }
     }
-    signatures
 }
 
 /// Formats a single IR `Gate` into one OpenQASM 3.0 statement line.

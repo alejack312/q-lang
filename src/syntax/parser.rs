@@ -166,7 +166,7 @@ impl Parser {
         Ok((statements, end_span))
     }
 
-    /// Parses a single statement (`let`, `return`, `for`, `if`, or expression statement).
+    /// Parses a single statement (`let`, `return`, `for`, `while`, `if`, assignment, or expression).
     ///
     /// @return Parsed `Statement` or `Err(ParseError)`.
     fn parse_statement(&mut self) -> Result<Statement, ParseError> {
@@ -174,7 +174,11 @@ impl Parser {
             TokenKind::Let => self.parse_let_statement(),
             TokenKind::Return => self.parse_return_statement(),
             TokenKind::For => self.parse_for_statement(),
+            TokenKind::While => self.parse_while_statement(),
             TokenKind::If => self.parse_if_statement(),
+            TokenKind::Identifier(_) if matches!(self.peek_next_kind(), Some(TokenKind::Equal)) => {
+                self.parse_assign_statement()
+            }
             _ => {
                 let expr = self.parse_expression()?;
                 let semi = self.expect(&TokenKind::Semicolon)?.get_span();
@@ -182,6 +186,49 @@ impl Parser {
                 Ok(Statement::Expression { expr, span })
             }
         }
+    }
+
+    /// Parses a classical variable reassignment statement `name = expr;`.
+    ///
+    /// @return `Statement::Assign` or `Err(ParseError)`.
+    fn parse_assign_statement(&mut self) -> Result<Statement, ParseError> {
+        let (name, start_span) = self.expect_identifier("variable name")?;
+        self.expect(&TokenKind::Equal)?;
+        let value = self.parse_expression()?;
+        let end_span = self.expect(&TokenKind::Semicolon)?.get_span();
+        Ok(Statement::Assign {
+            name,
+            value,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    /// Parses a bounded runtime feedback loop: `while (cond)` or `while (cond, max: N) { ... }`.
+    ///
+    /// @return `Statement::While` or `Err(ParseError)`.
+    fn parse_while_statement(&mut self) -> Result<Statement, ParseError> {
+        let start_span = self.expect(&TokenKind::While)?.get_span();
+        self.expect(&TokenKind::LParen)?;
+        let condition = self.parse_expression()?;
+        let max_iterations = if self.match_kind(&TokenKind::Comma) {
+            let is_named_max = matches!(self.current_kind(), TokenKind::Identifier(n) if n == "max")
+                && matches!(self.peek_next_kind(), Some(TokenKind::Colon));
+            if is_named_max {
+                self.advance();
+                self.expect(&TokenKind::Colon)?;
+            }
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::RParen)?;
+        let (body, end_span) = self.parse_block()?;
+        Ok(Statement::While {
+            condition,
+            max_iterations,
+            body,
+            span: start_span.merge(end_span),
+        })
     }
 
     /// Parses `let name[: Type] = expr;`.
@@ -359,7 +406,7 @@ impl Parser {
         }
     }
 
-    /// Parses `if (cond) { ... } [else { ... }]`.
+    /// Parses `if (cond) { ... } [else if (...) { ... } | else { ... }]`.
     ///
     /// @return `Statement::If` or `Err(ParseError)`.
     fn parse_if_statement(&mut self) -> Result<Statement, ParseError> {
@@ -369,9 +416,15 @@ impl Parser {
         self.expect(&TokenKind::RParen)?;
         let (then_branch, mut end_span) = self.parse_block()?;
         let else_branch = if self.match_kind(&TokenKind::Else) {
-            let (branch, else_end) = self.parse_block()?;
-            end_span = else_end;
-            branch
+            if self.check(&TokenKind::If) {
+                let nested = self.parse_if_statement()?;
+                end_span = nested.get_span();
+                vec![nested]
+            } else {
+                let (branch, else_end) = self.parse_block()?;
+                end_span = else_end;
+                branch
+            }
         } else {
             Vec::new()
         };
@@ -392,6 +445,7 @@ impl Parser {
             "Int" => Ok(TypeAnnotation::Int),
             "Float" => Ok(TypeAnnotation::Float),
             "Bool" => Ok(TypeAnnotation::Bool),
+            "Bit" => Ok(TypeAnnotation::Bit),
             "String" => Ok(TypeAnnotation::String),
             "Graph" => Ok(TypeAnnotation::Graph),
             "Hypergraph" => Ok(TypeAnnotation::Hypergraph),

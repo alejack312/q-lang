@@ -11,7 +11,7 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends ir::circuit, std::f64::consts::PI
 
-use crate::ir::circuit::{Circuit, Gate, QubitId};
+use crate::ir::circuit::{Circuit, Gate, Op, QubitId};
 use std::f64::consts::PI;
 
 /// Tolerance below which a rotation angle is treated as zero identity.
@@ -92,10 +92,11 @@ enum PairCombination {
     None,
 }
 
-/// Runs fixed-point algebraic gate optimization on `circuit`.
+/// Runs fixed-point algebraic gate optimization on `circuit` across basic blocks.
 ///
-/// Preserves exact unitary semantics (up to machine precision) while reducing
-/// redundant gates and circuit depth.
+/// Operates recursively over `Vec<Op>` on maximal contiguous runs of `Op::Gate(...)`,
+/// never commuting gates across `MeasureBit`, `Reset`, `IfBit`, or `WhileBit` boundaries,
+/// while optimizing gate blocks inside conditional branches and loop bodies.
 ///
 /// @param circuit Unoptimized Core Quantum IR `Circuit`.
 /// @return `OptimizationReport` containing the simplified `Circuit` and before/after metrics.
@@ -103,7 +104,101 @@ pub fn optimize_circuit(circuit: &Circuit) -> OptimizationReport {
     let gates_before = circuit.get_gates().len();
     let depth_before = circuit.compute_depth();
 
-    let mut current_gates: Vec<Gate> = circuit.get_gates().to_vec();
+    let (optimized_ops, passes_applied) = optimize_ops(circuit.get_ops());
+
+    let optimized = Circuit::from_ops(
+        circuit.get_name().to_string(),
+        circuit.get_num_qubits(),
+        circuit.get_num_cbits(),
+        optimized_ops,
+        circuit.get_readouts().to_vec(),
+    );
+    let gates_after = optimized.get_gates().len();
+    let depth_after = optimized.compute_depth();
+
+    OptimizationReport {
+        circuit: optimized,
+        gates_before,
+        gates_after,
+        depth_before,
+        depth_after,
+        passes_applied: passes_applied.max(1),
+    }
+}
+
+/// Optimizes a sequence of structured `Op` instructions by basic block, recursing into branches/loops.
+///
+/// @param ops Input operation slice.
+/// @return `(optimized_ops, max_passes_applied)` tuple.
+fn optimize_ops(ops: &[Op]) -> (Vec<Op>, usize) {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut gate_block = Vec::new();
+    let mut max_passes = 0usize;
+
+    for op in ops {
+        match op {
+            Op::Gate(gate) => gate_block.push(gate.clone()),
+            Op::MeasureBit { .. } | Op::Reset(_) => {
+                flush_gate_block(&mut gate_block, &mut out, &mut max_passes);
+                out.push(op.clone());
+            }
+            Op::IfBit {
+                condition,
+                then_ops,
+                else_ops,
+            } => {
+                flush_gate_block(&mut gate_block, &mut out, &mut max_passes);
+                let (opt_then, p_then) = optimize_ops(then_ops);
+                let (opt_else, p_else) = optimize_ops(else_ops);
+                max_passes = max_passes.max(p_then).max(p_else);
+                out.push(Op::IfBit {
+                    condition: condition.clone(),
+                    then_ops: opt_then,
+                    else_ops: opt_else,
+                });
+            }
+            Op::WhileBit {
+                condition,
+                max_iterations,
+                body,
+            } => {
+                flush_gate_block(&mut gate_block, &mut out, &mut max_passes);
+                let (opt_body, p_body) = optimize_ops(body);
+                max_passes = max_passes.max(p_body);
+                out.push(Op::WhileBit {
+                    condition: condition.clone(),
+                    max_iterations: *max_iterations,
+                    body: opt_body,
+                });
+            }
+        }
+    }
+
+    flush_gate_block(&mut gate_block, &mut out, &mut max_passes);
+    (out, max_passes)
+}
+
+/// Flushes an accumulated basic block of contiguous gates through fixed-point algebraic passes.
+///
+/// @param gate_block Mutable buffer of contiguous `Gate` instructions (cleared on return).
+/// @param out Destination `Vec<Op>` receiving the optimized `Op::Gate` sequence.
+/// @param max_passes Running maximum of fixed-point pass rounds executed.
+fn flush_gate_block(gate_block: &mut Vec<Gate>, out: &mut Vec<Op>, max_passes: &mut usize) {
+    if gate_block.is_empty() {
+        return;
+    }
+    let (simplified, passes) = optimize_gate_block(gate_block);
+    *max_passes = (*max_passes).max(passes);
+    out.extend(simplified.into_iter().map(Op::Gate));
+    gate_block.clear();
+}
+
+/// Executes fixed-point zero-rotation removal and adjacent gate pair simplification on one basic block.
+///
+/// @param gates Contiguous slice of `Gate` instructions within a single basic block.
+/// @return `(simplified_gates, passes_applied)` tuple.
+fn optimize_gate_block(gates: &[Gate]) -> (Vec<Gate>, usize) {
+    let mut current_gates: Vec<Gate> = gates.to_vec();
     let mut passes_applied = 0usize;
 
     for _ in 0..MAX_OPTIMIZATION_PASSES {
@@ -119,23 +214,7 @@ pub fn optimize_circuit(circuit: &Circuit) -> OptimizationReport {
         }
     }
 
-    let optimized = Circuit::from_parts(
-        circuit.get_name().to_string(),
-        circuit.get_num_qubits(),
-        current_gates,
-        circuit.get_readouts().to_vec(),
-    );
-    let gates_after = optimized.get_gates().len();
-    let depth_after = optimized.compute_depth();
-
-    OptimizationReport {
-        circuit: optimized,
-        gates_before,
-        gates_after,
-        depth_before,
-        depth_after,
-        passes_applied,
-    }
+    (current_gates, passes_applied)
 }
 
 /// Drops rotation and phase gates whose normalized angle is equivalent to zero.
