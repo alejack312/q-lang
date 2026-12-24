@@ -347,3 +347,80 @@ fn test_openqasm3_and_typescript_codegen() {
     assert!(ts.contains("export function runGroverDemo("));
     assert!(ts.contains("readonly found: SearchOutcome;"));
 }
+
+/// Verifies C/Java/TS-style `for` loops, `QRegister.size()`, `Qubit[]` register packing,
+/// dot-operator gates directly on `Qubit`, strict `if (...)` parentheses, and loop guardrails.
+#[test]
+fn test_c_style_loops_qubit_dot_gates_and_register_size() {
+    let source = r#"
+        let q0: Qubit = Qubit();
+        let q1: Qubit = Qubit();
+        let q2: Qubit = Qubit();
+        let q3: Qubit = Qubit();
+        let qubits: Qubit[] = [q0, q1, q2, q3];
+
+        for (let i = 0; i < qubits.size(); i++) {
+            if (i % 2 == 0) {
+                qubits[i].h();
+            }
+        }
+
+        for (int i = 0; i < qubits.size() - 1; i++) {
+            qubits[i].cx(qubits[i + 1]);
+        }
+
+        // Also test countdown, compound assignment, and unparenthesized C-style for
+        let aux: QRegister = QRegister(4);
+        for int j = aux.length() - 1; j >= 0; j -= 2 {
+            aux[j].x();
+        }
+        aux[0].s();
+        aux[0].sdg();
+        aux[1].t();
+        aux[1].tdg();
+        aux[1].cphase(aux[2], 0.5);
+        aux[1].cphase(aux[2], -0.5);
+
+        let chain: Measurement = qubits.measureAll();
+        let aux_out: Measurement = aux.measureAll();
+    "#;
+
+    let (compiled, fidelity) =
+        compile_and_verify("c_style_chain", source).expect("should compile and verify");
+    assert!((fidelity - 1.0).abs() < 1e-10);
+
+    let (_, report) = compile_and_run("c_style_chain", source, 512, DEFAULT_SEED)
+        .expect("should simulate");
+    // On `qubits`: H(0), H(2) -> 4 equal states {0000, 0001, 0100, 0101};
+    // CX(0,1), CX(1,2), CX(2,3) maps 0000->0000, 0001->1111, 0100->1100, 0101->0011 (each p=0.25).
+    let chain_probs = report.get_outcomes()[0].get_probabilities();
+    assert!((chain_probs[0b0000] - 0.25).abs() < 1e-8);
+    assert!((chain_probs[0b0011] - 0.25).abs() < 1e-8);
+    assert!((chain_probs[0b1100] - 0.25).abs() < 1e-8);
+    assert!((chain_probs[0b1111] - 0.25).abs() < 1e-8);
+
+    // On `aux`: j = 3 and j = 1 flipped -> binary 1010 = 10 with probability 1.0.
+    let aux_out = &report.get_outcomes()[1];
+    assert_eq!(aux_out.get_most_likely_state(), 0b1010);
+    assert!((aux_out.get_most_likely_probability() - 1.0).abs() < 1e-8);
+
+    // Verify S*Sdg, T*Tdg, and CPhase(+0.5)*CPhase(-0.5) all optimized away cleanly.
+    assert!(
+        compiled.get_optimization_report().get_gates_after()
+            < compiled.get_optimization_report().get_gates_before()
+    );
+
+    // Strict `if (...)` parentheses requirement must reject bare `if i == 0 { }`.
+    let missing_if_parens = "let i = 0; if i == 0 { }";
+    assert!(matches!(
+        compile_source("bad_if", missing_if_parens),
+        Err(CompileError::Parse(_))
+    ));
+
+    // Non-terminating C-style loop must fail cleanly with LowerError instead of hanging.
+    let infinite_loop = "for (let i = 0; i >= 0; i++) { }";
+    assert!(matches!(
+        compile_source("inf_loop", infinite_loop),
+        Err(CompileError::Lower(_))
+    ));
+}

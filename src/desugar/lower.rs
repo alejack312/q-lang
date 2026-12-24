@@ -21,12 +21,15 @@ use crate::qit::matrix::Matrix;
 use crate::qit::state::DensityMatrix;
 use crate::simulator::complex::Complex;
 use crate::syntax::ast::{
-    BinaryOp, CallArgument, CircuitDecl, Expr, Program, Statement, UnaryOp,
+    BinaryOp, CallArgument, CircuitDecl, Expr, LoopUpdate, Program, Statement, UnaryOp,
 };
 use crate::syntax::span::Span;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fmt;
+
+/// Maximum number of compile-time iterations permitted for a C-style `for` loop.
+const MAX_LOOP_ITERATIONS: usize = 100_000;
 
 /// Error raised when a statically typed program cannot be lowered to IR (e.g., negative register size).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +196,64 @@ impl Lowerer {
                 }
                 Ok(None)
             }
+            Statement::ForCStyle {
+                variable,
+                init,
+                condition,
+                update,
+                body,
+                span,
+                ..
+            } => {
+                let mut current = self.expect_int(init, "for-loop initializer", *span)?;
+                self.push_scope();
+                self.define_value(variable.clone(), CompileValue::Int(current));
+
+                let mut iterations = 0usize;
+                while self.expect_bool(condition, "for-loop condition", *span)? {
+                    iterations += 1;
+                    if iterations > MAX_LOOP_ITERATIONS {
+                        self.pop_scope();
+                        return Err(LowerError::new(
+                            format!(
+                                "For-loop exceeded maximum compile-time iteration limit ({})",
+                                MAX_LOOP_ITERATIONS
+                            ),
+                            *span,
+                        ));
+                    }
+
+                    self.push_scope();
+                    for inner in body {
+                        if let Some(ret) = self.lower_statement(inner)? {
+                            self.pop_scope();
+                            self.pop_scope();
+                            return Ok(Some(ret));
+                        }
+                    }
+                    self.pop_scope();
+
+                    current = match update {
+                        LoopUpdate::Increment => current.wrapping_add(1),
+                        LoopUpdate::Decrement => current.wrapping_sub(1),
+                        LoopUpdate::AddAssign(rhs) => {
+                            let step = self.expect_int(rhs, "for-loop += step", *span)?;
+                            current.wrapping_add(step)
+                        }
+                        LoopUpdate::SubAssign(rhs) => {
+                            let step = self.expect_int(rhs, "for-loop -= step", *span)?;
+                            current.wrapping_sub(step)
+                        }
+                        LoopUpdate::Assign(rhs) => {
+                            self.expect_int(rhs, "for-loop update", *span)?
+                        }
+                    };
+                    self.assign_value(variable, CompileValue::Int(current));
+                }
+
+                self.pop_scope();
+                Ok(None)
+            }
             Statement::If {
                 condition,
                 then_branch,
@@ -233,10 +294,26 @@ impl Lowerer {
                 .lookup_value(name)
                 .cloned()
                 .ok_or_else(|| LowerError::new(format!("Undefined identifier '{}'", name), *span)),
-            Expr::ArrayLiteral { elements, .. } => {
+            Expr::ArrayLiteral { elements, span } => {
                 let mut items = Vec::with_capacity(elements.len());
                 for elem in elements {
                     items.push(self.lower_expr(elem, None)?);
+                }
+                if !items.is_empty() && items.iter().all(|v| matches!(v, CompileValue::Qubit(_))) {
+                    let mut qubits = Vec::with_capacity(items.len());
+                    let mut seen = HashSet::new();
+                    for item in items {
+                        if let CompileValue::Qubit(id) = item {
+                            if !seen.insert(id) {
+                                return Err(LowerError::new(
+                                    format!("Register literal cannot contain {} more than once", id),
+                                    *span,
+                                ));
+                            }
+                            qubits.push(id);
+                        }
+                    }
+                    return Ok(CompileValue::QRegister(qubits));
                 }
                 Ok(CompileValue::Array(items))
             }
@@ -416,7 +493,7 @@ impl Lowerer {
                     self.circuit.allocate_register(count as usize),
                 ))
             }
-            "h" | "x" | "y" | "z" | "s" | "t" => {
+            "h" | "x" | "y" | "z" | "s" | "sdg" | "t" | "tdg" => {
                 let q = self.expect_qubit(arguments[0].get_value(), span)?;
                 let gate = match callee {
                     "h" => Gate::H(q),
@@ -424,7 +501,9 @@ impl Lowerer {
                     "y" => Gate::Y(q),
                     "z" => Gate::Z(q),
                     "s" => Gate::S(q),
-                    _ => Gate::T(q),
+                    "sdg" => Gate::Sdg(q),
+                    "t" => Gate::T(q),
+                    _ => Gate::Tdg(q),
                 };
                 self.circuit.push_gate(gate);
                 Ok(CompileValue::Void)
@@ -444,6 +523,12 @@ impl Lowerer {
             "cx" | "cnot" | "cz" | "swap" => {
                 let q0 = self.expect_qubit(arguments[0].get_value(), span)?;
                 let q1 = self.expect_qubit(arguments[1].get_value(), span)?;
+                if q0 == q1 {
+                    return Err(LowerError::new(
+                        format!("Gate '{}' cannot target {} more than once", callee, q0),
+                        span,
+                    ));
+                }
                 let gate = match callee {
                     "cx" | "cnot" => Gate::Cx {
                         control: q0,
@@ -456,6 +541,23 @@ impl Lowerer {
                     _ => Gate::Swap(q0, q1),
                 };
                 self.circuit.push_gate(gate);
+                Ok(CompileValue::Void)
+            }
+            "cphase" => {
+                let q0 = self.expect_qubit(arguments[0].get_value(), span)?;
+                let q1 = self.expect_qubit(arguments[1].get_value(), span)?;
+                if q0 == q1 {
+                    return Err(LowerError::new(
+                        format!("Gate 'cphase' cannot target {} more than once", q0),
+                        span,
+                    ));
+                }
+                let angle = self.expect_float(arguments[2].get_value(), "angle", span)?;
+                self.circuit.push_gate(Gate::CPhase {
+                    control: q0,
+                    target: q1,
+                    angle,
+                });
                 Ok(CompileValue::Void)
             }
             "ccx" | "toffoli" => {
@@ -765,7 +867,7 @@ impl Lowerer {
                 .map_err(|msg| LowerError::new(msg, span))?;
                 Ok(CompileValue::ReadoutRef(name))
             }
-            "length" => Ok(CompileValue::Int(items.len() as i64)),
+            "length" | "size" => Ok(CompileValue::Int(items.len() as i64)),
             _ => Err(LowerError::new(
                 format!("Unknown Array method '{}'", method),
                 span,
@@ -790,7 +892,8 @@ impl Lowerer {
         span: Span,
     ) -> Result<CompileValue, LowerError> {
         match method {
-            "h" | "x" | "y" | "z" | "s" | "t" => {
+            "size" | "length" => Ok(CompileValue::Int(reg.len() as i64)),
+            "h" | "x" | "y" | "z" | "s" | "sdg" | "t" | "tdg" => {
                 let idx = self.expect_register_index(arguments[0].get_value(), reg.len(), span)?;
                 let q = reg[idx];
                 let gate = match method {
@@ -799,7 +902,9 @@ impl Lowerer {
                     "y" => Gate::Y(q),
                     "z" => Gate::Z(q),
                     "s" => Gate::S(q),
-                    _ => Gate::T(q),
+                    "sdg" => Gate::Sdg(q),
+                    "t" => Gate::T(q),
+                    _ => Gate::Tdg(q),
                 };
                 self.circuit.push_gate(gate);
                 Ok(CompileValue::Void)
@@ -815,6 +920,23 @@ impl Lowerer {
                     _ => Gate::Phase(q, angle),
                 };
                 self.circuit.push_gate(gate);
+                Ok(CompileValue::Void)
+            }
+            "cphase" => {
+                let i0 = self.expect_register_index(arguments[0].get_value(), reg.len(), span)?;
+                let i1 = self.expect_register_index(arguments[1].get_value(), reg.len(), span)?;
+                if i0 == i1 {
+                    return Err(LowerError::new(
+                        format!("Register gate 'cphase' cannot use index {} twice", i0),
+                        span,
+                    ));
+                }
+                let angle = self.expect_float(arguments[2].get_value(), "angle", span)?;
+                self.circuit.push_gate(Gate::CPhase {
+                    control: reg[i0],
+                    target: reg[i1],
+                    angle,
+                });
                 Ok(CompileValue::Void)
             }
             "cx" | "cnot" | "cz" | "swap" => {
@@ -933,6 +1055,85 @@ impl Lowerer {
         span: Span,
     ) -> Result<CompileValue, LowerError> {
         match method {
+            "h" | "x" | "y" | "z" | "s" | "sdg" | "t" | "tdg" => {
+                let gate = match method {
+                    "h" => Gate::H(qubit),
+                    "x" => Gate::X(qubit),
+                    "y" => Gate::Y(qubit),
+                    "z" => Gate::Z(qubit),
+                    "s" => Gate::S(qubit),
+                    "sdg" => Gate::Sdg(qubit),
+                    "t" => Gate::T(qubit),
+                    _ => Gate::Tdg(qubit),
+                };
+                self.circuit.push_gate(gate);
+                Ok(CompileValue::Void)
+            }
+            "rx" | "ry" | "rz" | "phase" => {
+                let angle = self.expect_float(arguments[0].get_value(), "angle", span)?;
+                let gate = match method {
+                    "rx" => Gate::Rx(qubit, angle),
+                    "ry" => Gate::Ry(qubit, angle),
+                    "rz" => Gate::Rz(qubit, angle),
+                    _ => Gate::Phase(qubit, angle),
+                };
+                self.circuit.push_gate(gate);
+                Ok(CompileValue::Void)
+            }
+            "cx" | "cnot" | "cz" | "swap" => {
+                let other = self.expect_qubit(arguments[0].get_value(), span)?;
+                if qubit == other {
+                    return Err(LowerError::new(
+                        format!("Qubit.{} cannot target {} more than once", method, qubit),
+                        span,
+                    ));
+                }
+                let gate = match method {
+                    "cx" | "cnot" => Gate::Cx {
+                        control: qubit,
+                        target: other,
+                    },
+                    "cz" => Gate::Cz {
+                        control: qubit,
+                        target: other,
+                    },
+                    _ => Gate::Swap(qubit, other),
+                };
+                self.circuit.push_gate(gate);
+                Ok(CompileValue::Void)
+            }
+            "cphase" => {
+                let other = self.expect_qubit(arguments[0].get_value(), span)?;
+                if qubit == other {
+                    return Err(LowerError::new(
+                        format!("Qubit.cphase cannot target {} more than once", qubit),
+                        span,
+                    ));
+                }
+                let angle = self.expect_float(arguments[1].get_value(), "angle", span)?;
+                self.circuit.push_gate(Gate::CPhase {
+                    control: qubit,
+                    target: other,
+                    angle,
+                });
+                Ok(CompileValue::Void)
+            }
+            "ccx" | "toffoli" => {
+                let c1 = self.expect_qubit(arguments[0].get_value(), span)?;
+                let target = self.expect_qubit(arguments[1].get_value(), span)?;
+                if qubit == c1 || qubit == target || c1 == target {
+                    return Err(LowerError::new(
+                        format!("Qubit.{} requires three distinct qubits", method),
+                        span,
+                    ));
+                }
+                self.circuit.push_gate(Gate::Ccx {
+                    control_a: qubit,
+                    control_b: c1,
+                    target,
+                });
+                Ok(CompileValue::Void)
+            }
             "apply" => {
                 let (label, channel) = self.expect_channel(arguments[0].get_value(), span)?;
                 self.emit_channel_on_qubits(&label, &channel, &[qubit], span)?;
@@ -2247,6 +2448,19 @@ impl Lowerer {
     fn define_value(&mut self, name: String, value: CompileValue) {
         if let Some(frame) = self.scopes.last_mut() {
             frame.insert(name, value);
+        }
+    }
+
+    /// Updates an existing binding in the innermost visible lexical frame (used by C-style loops).
+    ///
+    /// @param name Binding identifier.
+    /// @param value New compile-time value.
+    fn assign_value(&mut self, name: &str, value: CompileValue) {
+        for frame in self.scopes.iter_mut().rev() {
+            if let Some(slot) = frame.get_mut(name) {
+                *slot = value;
+                return;
+            }
         }
     }
 

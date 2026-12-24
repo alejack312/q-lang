@@ -210,6 +210,21 @@ impl CircuitDecl {
     }
 }
 
+/// Update clause in a C/Java/TypeScript-style `for` loop header.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopUpdate {
+    /// Postfix or prefix increment (`i++` or `++i`).
+    Increment,
+    /// Postfix or prefix decrement (`i--` or `--i`).
+    Decrement,
+    /// Compound addition (`i += expr`).
+    AddAssign(Expr),
+    /// Compound subtraction (`i -= expr`).
+    SubAssign(Expr),
+    /// Direct reassignment (`i = expr`).
+    Assign(Expr),
+}
+
 /// Statement variants in the `.ql` surface language.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -224,11 +239,21 @@ pub enum Statement {
     Expression { expr: Expr, span: Span },
     /// Return statement inside a circuit block.
     Return { value: Option<Expr>, span: Span },
-    /// Bounded classical loop: `for i in start..end { ... }`
+    /// Bounded classical range loop: `for i in start..end { ... }`
     ForRange {
         variable: String,
         start: Expr,
         end: Expr,
+        body: Vec<Statement>,
+        span: Span,
+    },
+    /// C/Java/TypeScript-style classical loop: `for (let i = 0; i < n; i++) { ... }`
+    ForCStyle {
+        variable: String,
+        init: Expr,
+        condition: Expr,
+        update_var: String,
+        update: LoopUpdate,
         body: Vec<Statement>,
         span: Span,
     },
@@ -251,6 +276,7 @@ impl Statement {
             | Statement::Expression { span, .. }
             | Statement::Return { span, .. }
             | Statement::ForRange { span, .. }
+            | Statement::ForCStyle { span, .. }
             | Statement::If { span, .. } => *span,
         }
     }

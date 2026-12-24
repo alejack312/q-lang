@@ -13,7 +13,7 @@ use crate::semantics::types::{
     ConsumptionReason, OwnershipState, SemanticError, SemanticErrorKind, Type,
 };
 use crate::syntax::ast::{
-    BinaryOp, CallArgument, CircuitDecl, Expr, Program, Statement, UnaryOp,
+    BinaryOp, CallArgument, CircuitDecl, Expr, LoopUpdate, Program, Statement, UnaryOp,
 };
 use crate::syntax::span::Span;
 use std::collections::{HashMap, HashSet};
@@ -304,6 +304,67 @@ impl TypeChecker {
                 }
                 self.pop_scope();
             }
+            Statement::ForCStyle {
+                variable,
+                init,
+                condition,
+                update_var,
+                update,
+                body,
+                span,
+            } => {
+                let init_ty = self.check_expr(init);
+                if init_ty != Type::Int {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!("For-loop initializer must be Int, found {}", init_ty),
+                        init.get_span(),
+                    );
+                }
+                self.push_scope();
+                self.define_binding(variable.clone(), Type::Int);
+
+                let cond_ty = self.check_expr(condition);
+                if cond_ty != Type::Bool {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!("For-loop condition must be Bool, found {}", cond_ty),
+                        condition.get_span(),
+                    );
+                }
+
+                if update_var != variable {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        format!(
+                            "For-loop update targets '{}', expected loop variable '{}'",
+                            update_var, variable
+                        ),
+                        *span,
+                    );
+                }
+
+                match update {
+                    LoopUpdate::Increment | LoopUpdate::Decrement => {}
+                    LoopUpdate::AddAssign(rhs)
+                    | LoopUpdate::SubAssign(rhs)
+                    | LoopUpdate::Assign(rhs) => {
+                        let rhs_ty = self.check_expr(rhs);
+                        if rhs_ty != Type::Int {
+                            self.push_error(
+                                SemanticErrorKind::TypeMismatch,
+                                format!("For-loop update expression must be Int, found {}", rhs_ty),
+                                rhs.get_span(),
+                            );
+                        }
+                    }
+                }
+
+                for inner in body {
+                    self.check_statement(inner, expected_return);
+                }
+                self.pop_scope();
+            }
             Statement::If {
                 condition,
                 then_branch,
@@ -438,10 +499,52 @@ impl TypeChecker {
             return Type::Array(Box::new(Type::Int));
         }
         let mut elem_type = self.check_expr(&elements[0]);
+        if elem_type == Type::Qubit {
+            // Packing distinct Qubits `[q0, q1, ...]` produces an affine `QRegister`,
+            // moving ownership of each identifier and rejecting duplicate targets.
+            let mut seen = HashSet::new();
+            for (idx, elem) in elements.iter().enumerate() {
+                let ty = if idx == 0 {
+                    Type::Qubit
+                } else {
+                    self.check_expr(elem)
+                };
+                if ty != Type::Qubit {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!(
+                            "Qubit register literal expects Qubit elements, found {}",
+                            ty
+                        ),
+                        elem.get_span(),
+                    );
+                    continue;
+                }
+                if let Some(target) = self.extract_quantum_target(elem) {
+                    if !seen.insert(target.clone()) {
+                        self.push_error(
+                            SemanticErrorKind::NoCloningViolation,
+                            "No-cloning violation: register literal cannot contain the same Qubit more than once",
+                            elem.get_span(),
+                        );
+                    }
+                }
+                if let Expr::Identifier { name, .. } = elem {
+                    self.mark_consumed(
+                        name,
+                        ConsumptionReason::Moved {
+                            target: "QRegister".to_string(),
+                        },
+                        elem.get_span(),
+                    );
+                }
+            }
+            return Type::QRegister;
+        }
         if elem_type.is_quantum_resource() {
             self.push_error(
                 SemanticErrorKind::NoCloningViolation,
-                "Arrays cannot store raw Qubit values directly; use QRegister(n) instead",
+                "Arrays cannot store QRegister values directly",
                 span,
             );
         }
@@ -576,7 +679,7 @@ impl TypeChecker {
                 self.expect_positional_types(callee, arguments, &[Type::Int], span);
                 Type::QRegister
             }
-            "h" | "x" | "y" | "z" | "s" | "t" => {
+            "h" | "x" | "y" | "z" | "s" | "sdg" | "t" | "tdg" => {
                 self.expect_positional_types(callee, arguments, &[Type::Qubit], span);
                 Type::Void
             }
@@ -587,6 +690,16 @@ impl TypeChecker {
             "cx" | "cnot" | "cz" | "swap" => {
                 self.expect_positional_types(callee, arguments, &[Type::Qubit, Type::Qubit], span);
                 self.reject_duplicate_quantum_operands(callee, arguments, span);
+                Type::Void
+            }
+            "cphase" => {
+                self.expect_positional_types(
+                    callee,
+                    arguments,
+                    &[Type::Qubit, Type::Qubit, Type::Float],
+                    span,
+                );
+                self.reject_duplicate_quantum_operands(callee, &arguments[..arguments.len().min(2)], span);
                 Type::Void
             }
             "ccx" | "toffoli" => {
@@ -947,11 +1060,11 @@ impl TypeChecker {
                 );
                 Type::SearchResult
             }
-            "length" => {
+            "length" | "size" => {
                 if !arguments.is_empty() {
                     self.push_error(
                         SemanticErrorKind::InvalidArguments,
-                        "Array.length() takes 0 arguments",
+                        format!("Array.{}() takes 0 arguments", method),
                         span,
                     );
                 }
@@ -983,7 +1096,17 @@ impl TypeChecker {
         span: Span,
     ) -> Type {
         match method {
-            "h" | "x" | "y" | "z" | "s" | "t" => {
+            "size" | "length" => {
+                if !arguments.is_empty() {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        format!("QRegister.{}() takes 0 arguments", method),
+                        span,
+                    );
+                }
+                Type::Int
+            }
+            "h" | "x" | "y" | "z" | "s" | "sdg" | "t" | "tdg" => {
                 self.expect_positional_types(
                     &format!("QRegister.{}", method),
                     arguments,
@@ -999,6 +1122,33 @@ impl TypeChecker {
                     &[Type::Int, Type::Float],
                     span,
                 );
+                Type::Void
+            }
+            "cphase" => {
+                self.expect_positional_types(
+                    "QRegister.cphase",
+                    arguments,
+                    &[Type::Int, Type::Int, Type::Float],
+                    span,
+                );
+                if arguments.len() >= 2 {
+                    if let (
+                        Expr::IntLiteral { value: a, .. },
+                        Expr::IntLiteral { value: b, .. },
+                    ) = (arguments[0].get_value(), arguments[1].get_value())
+                    {
+                        if a == b {
+                            self.push_error(
+                                SemanticErrorKind::NoCloningViolation,
+                                format!(
+                                    "No-cloning violation: QRegister.cphase cannot target qubit index {} twice",
+                                    a
+                                ),
+                                span,
+                            );
+                        }
+                    }
+                }
                 Type::Void
             }
             "cx" | "cnot" | "cz" | "swap" => {
@@ -1139,6 +1289,69 @@ impl TypeChecker {
         span: Span,
     ) -> Type {
         match method {
+            "h" | "x" | "y" | "z" | "s" | "sdg" | "t" | "tdg" => {
+                self.expect_positional_types(
+                    &format!("Qubit.{}", method),
+                    arguments,
+                    &[],
+                    span,
+                );
+                Type::Void
+            }
+            "rx" | "ry" | "rz" | "phase" => {
+                self.expect_positional_types(
+                    &format!("Qubit.{}", method),
+                    arguments,
+                    &[Type::Float],
+                    span,
+                );
+                Type::Void
+            }
+            "cx" | "cnot" | "cz" | "swap" => {
+                self.expect_positional_types(
+                    &format!("Qubit.{}", method),
+                    arguments,
+                    &[Type::Qubit],
+                    span,
+                );
+                self.reject_duplicate_receiver_and_args(
+                    &format!("Qubit.{}", method),
+                    receiver,
+                    arguments,
+                    span,
+                );
+                Type::Void
+            }
+            "cphase" => {
+                self.expect_positional_types(
+                    "Qubit.cphase",
+                    arguments,
+                    &[Type::Qubit, Type::Float],
+                    span,
+                );
+                self.reject_duplicate_receiver_and_args(
+                    "Qubit.cphase",
+                    receiver,
+                    &arguments[..arguments.len().min(1)],
+                    span,
+                );
+                Type::Void
+            }
+            "ccx" | "toffoli" => {
+                self.expect_positional_types(
+                    &format!("Qubit.{}", method),
+                    arguments,
+                    &[Type::Qubit, Type::Qubit],
+                    span,
+                );
+                self.reject_duplicate_receiver_and_args(
+                    &format!("Qubit.{}", method),
+                    receiver,
+                    arguments,
+                    span,
+                );
+                Type::Void
+            }
             "apply" => {
                 self.expect_positional_types("Qubit.apply", arguments, &[Type::Channel], span);
                 Type::Void
@@ -1855,6 +2068,45 @@ impl TypeChecker {
                         format!(
                             "No-cloning violation: '{}' cannot use quantum operand '{}' more than once",
                             callee, label
+                        ),
+                        span,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rejects dot-operator multi-qubit gates when `receiver` aliases any argument or two arguments alias each other.
+    ///
+    /// @param op_name Display name of the dot-operator gate (e.g., `"Qubit.cx"`).
+    /// @param receiver Receiver expression before `.`.
+    /// @param arguments Quantum argument expressions.
+    /// @param span Call span.
+    fn reject_duplicate_receiver_and_args(
+        &mut self,
+        op_name: &str,
+        receiver: &Expr,
+        arguments: &[CallArgument],
+        span: Span,
+    ) {
+        let mut seen = HashSet::new();
+        if let Some(recv_target) = self.extract_quantum_target(receiver) {
+            seen.insert(recv_target);
+        }
+        for arg in arguments {
+            if let Some(target) = self.extract_quantum_target(arg.get_value()) {
+                if !seen.insert(target.clone()) {
+                    let label = match target {
+                        QuantumTarget::Variable(var) => var,
+                        QuantumTarget::Indexed { register, index } => {
+                            format!("{}[{}]", register, index)
+                        }
+                    };
+                    self.push_error(
+                        SemanticErrorKind::NoCloningViolation,
+                        format!(
+                            "No-cloning violation: '{}' cannot use quantum operand '{}' more than once",
+                            op_name, label
                         ),
                         span,
                     );

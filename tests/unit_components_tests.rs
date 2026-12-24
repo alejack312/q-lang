@@ -81,7 +81,7 @@ fn test_unit_parser_precedence_and_syntax_errors() {
         }
     ));
 
-    let unary_prog = parse_source("let u = --5;").expect("double unary minus parses");
+    let unary_prog = parse_source("let u = -(-5);").expect("nested unary minus parses");
     let Statement::Let { value: u_val, .. } = &unary_prog.get_statements()[0] else {
         panic!("expected Let");
     };

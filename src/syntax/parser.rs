@@ -8,8 +8,8 @@
 //! @depends syntax::ast, syntax::lexer, syntax::span, syntax::token
 
 use crate::syntax::ast::{
-    BinaryOp, CallArgument, CircuitDecl, Expr, Parameter, Program, Statement, TypeAnnotation,
-    UnaryOp,
+    BinaryOp, CallArgument, CircuitDecl, Expr, LoopUpdate, Parameter, Program, Statement,
+    TypeAnnotation, UnaryOp,
 };
 use crate::syntax::lexer::{LexError, Lexer};
 use crate::syntax::span::Span;
@@ -223,11 +223,31 @@ impl Parser {
         })
     }
 
-    /// Parses `for variable in start..end { body }`.
+    /// Parses either a range loop (`for i in start..end { ... }`) or a C/Java/TS-style loop
+    /// (`for (let i = 0; i < n; i++) { ... }` or `for (int i = 0; i < n; i++) { ... }`).
     ///
-    /// @return `Statement::ForRange` or `Err(ParseError)`.
+    /// @return `Statement::ForRange`, `Statement::ForCStyle`, or `Err(ParseError)`.
     fn parse_for_statement(&mut self) -> Result<Statement, ParseError> {
         let start_span = self.expect(&TokenKind::For)?.get_span();
+
+        // Parenthesized C/Java/TS-style loop: `for (init; cond; update) { ... }`
+        if self.match_kind(&TokenKind::LParen) {
+            return self.parse_c_style_for_rest(start_span, true);
+        }
+
+        // Unparenthesized C/Java/TS-style loop: `for let i = 0; ...` or `for int i = 0; ...`
+        let is_unparen_c_style = match self.current_kind() {
+            TokenKind::Let => true,
+            TokenKind::Identifier(name) if name == "int" || name == "Int" => {
+                matches!(self.peek_next_kind(), Some(TokenKind::Identifier(_)))
+            }
+            _ => false,
+        };
+        if is_unparen_c_style {
+            return self.parse_c_style_for_rest(start_span, false);
+        }
+
+        // Range-style loop: `for variable in start..end { body }`
         let (variable, _) = self.expect_identifier("loop variable")?;
         self.expect(&TokenKind::In)?;
         let start = self.parse_expression()?;
@@ -241,6 +261,102 @@ impl Parser {
             body,
             span: start_span.merge(end_span),
         })
+    }
+
+    /// Parses the header and body of a C/Java/TypeScript-style `for` loop after `for` (and optional `(`).
+    ///
+    /// Supports `let i = 0`, `let i: Int = 0`, `int i = 0`, `Int i = 0`, or `i = 0` initializers,
+    /// arbitrary boolean condition expressions, and `i++`, `i--`, `++i`, `--i`, `i += e`, `i -= e`,
+    /// or `i = e` update clauses.
+    ///
+    /// @param start_span Span of the leading `for` keyword.
+    /// @param expect_rparen Whether a closing `)` must follow the update clause.
+    /// @return `Statement::ForCStyle` or `Err(ParseError)`.
+    fn parse_c_style_for_rest(
+        &mut self,
+        start_span: Span,
+        expect_rparen: bool,
+    ) -> Result<Statement, ParseError> {
+        // Optional `let`, `int`, or `Int` prefix before the loop variable
+        if self.match_kind(&TokenKind::Let) {
+            // consumed `let`
+        } else if let TokenKind::Identifier(name) = self.current_kind() {
+            if (name == "int" || name == "Int")
+                && matches!(self.peek_next_kind(), Some(TokenKind::Identifier(_)))
+            {
+                self.advance();
+            }
+        }
+
+        let (variable, _) = self.expect_identifier("loop variable")?;
+        if self.match_kind(&TokenKind::Colon) {
+            let ann = self.parse_type_annotation()?;
+            if ann != TypeAnnotation::Int {
+                return Err(ParseError::new(
+                    format!("C-style loop variable must have type Int, found {}", ann),
+                    start_span,
+                ));
+            }
+        }
+        self.expect(&TokenKind::Equal)?;
+        let init = self.parse_expression()?;
+        self.expect(&TokenKind::Semicolon)?;
+
+        let condition = self.parse_expression()?;
+        self.expect(&TokenKind::Semicolon)?;
+
+        let (update_var, update) = self.parse_loop_update()?;
+        if expect_rparen {
+            self.expect(&TokenKind::RParen)?;
+        }
+
+        let (body, end_span) = self.parse_block()?;
+        Ok(Statement::ForCStyle {
+            variable,
+            init,
+            condition,
+            update_var,
+            update,
+            body,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    /// Parses a C/Java/TS loop update expression (`i++`, `i--`, `++i`, `--i`, `i += e`, `i -= e`, `i = e`).
+    ///
+    /// @return `(updated_var_name, LoopUpdate)` tuple or `Err(ParseError)`.
+    fn parse_loop_update(&mut self) -> Result<(String, LoopUpdate), ParseError> {
+        if self.match_kind(&TokenKind::PlusPlus) {
+            let (name, _) = self.expect_identifier("loop variable after '++'")?;
+            return Ok((name, LoopUpdate::Increment));
+        }
+        if self.match_kind(&TokenKind::MinusMinus) {
+            let (name, _) = self.expect_identifier("loop variable after '--'")?;
+            return Ok((name, LoopUpdate::Decrement));
+        }
+        let (name, span) = self.expect_identifier("loop update variable")?;
+        if self.match_kind(&TokenKind::PlusPlus) {
+            Ok((name, LoopUpdate::Increment))
+        } else if self.match_kind(&TokenKind::MinusMinus) {
+            Ok((name, LoopUpdate::Decrement))
+        } else if self.match_kind(&TokenKind::PlusEqual) {
+            let rhs = self.parse_expression()?;
+            Ok((name, LoopUpdate::AddAssign(rhs)))
+        } else if self.match_kind(&TokenKind::MinusEqual) {
+            let rhs = self.parse_expression()?;
+            Ok((name, LoopUpdate::SubAssign(rhs)))
+        } else if self.match_kind(&TokenKind::Equal) {
+            let rhs = self.parse_expression()?;
+            Ok((name, LoopUpdate::Assign(rhs)))
+        } else {
+            Err(ParseError::new(
+                format!(
+                    "Expected loop update operator ('++', '--', '+=', '-=', or '='), found {}",
+                    self.current_kind()
+                ),
+                span,
+            ))
+        }
     }
 
     /// Parses `if (cond) { ... } [else { ... }]`.
@@ -278,7 +394,14 @@ impl Parser {
             "Bool" => Ok(TypeAnnotation::Bool),
             "String" => Ok(TypeAnnotation::String),
             "Graph" => Ok(TypeAnnotation::Graph),
-            "Qubit" => Ok(TypeAnnotation::Qubit),
+            "Qubit" => {
+                if self.match_kind(&TokenKind::LBracket) {
+                    self.expect(&TokenKind::RBracket)?;
+                    Ok(TypeAnnotation::QRegister)
+                } else {
+                    Ok(TypeAnnotation::Qubit)
+                }
+            }
             "QRegister" => Ok(TypeAnnotation::QRegister),
             "DensityMatrix" => Ok(TypeAnnotation::DensityMatrix),
             "Channel" => Ok(TypeAnnotation::Channel),

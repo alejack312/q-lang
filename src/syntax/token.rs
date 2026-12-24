@@ -44,7 +44,11 @@ pub enum TokenKind {
 
     // Operators
     Plus,
+    PlusPlus,
+    PlusEqual,
     Minus,
+    MinusMinus,
+    MinusEqual,
     Star,
     Slash,
     Percent,
@@ -127,7 +131,11 @@ impl fmt::Display for TokenKind {
             TokenKind::Dot => write!(f, "'.'"),
             TokenKind::DotDot => write!(f, "'..'"),
             TokenKind::Plus => write!(f, "'+'"),
+            TokenKind::PlusPlus => write!(f, "'++'"),
+            TokenKind::PlusEqual => write!(f, "'+='"),
             TokenKind::Minus => write!(f, "'-'"),
+            TokenKind::MinusMinus => write!(f, "'--'"),
+            TokenKind::MinusEqual => write!(f, "'-='"),
             TokenKind::Star => write!(f, "'*'"),
             TokenKind::Slash => write!(f, "'/'"),
             TokenKind::Percent => write!(f, "'%'"),

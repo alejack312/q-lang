@@ -374,8 +374,28 @@ impl<'a> Lexer<'a> {
             b',' => TokenKind::Comma,
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semicolon,
-            b'+' => TokenKind::Plus,
-            b'-' => TokenKind::Minus,
+            b'+' => {
+                if self.peek() == Some(b'+') {
+                    self.advance();
+                    TokenKind::PlusPlus
+                } else if self.peek() == Some(b'=') {
+                    self.advance();
+                    TokenKind::PlusEqual
+                } else {
+                    TokenKind::Plus
+                }
+            }
+            b'-' => {
+                if self.peek() == Some(b'-') {
+                    self.advance();
+                    TokenKind::MinusMinus
+                } else if self.peek() == Some(b'=') {
+                    self.advance();
+                    TokenKind::MinusEqual
+                } else {
+                    TokenKind::Minus
+                }
+            }
             b'*' => TokenKind::Star,
             b'/' => TokenKind::Slash,
             b'%' => TokenKind::Percent,

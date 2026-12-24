@@ -568,3 +568,30 @@ test("QlangWasmRuntime mock-instance isolation verifies framing and alloc/deallo
   const framed = encodeFramedArgs(["a", "bc"]);
   assert.equal(framed.byteLength, 4 + (4 + 1) + (4 + 2));
 });
+
+test("C/Java/TS for-loops, QRegister.size(), Qubit[] packing, and Qubit dot-gates run in WASM", () => {
+  const source = [
+    "let q0: Qubit = Qubit();",
+    "let q1: Qubit = Qubit();",
+    "let q2: Qubit = Qubit();",
+    "let q3: Qubit = Qubit();",
+    "let qubits: Qubit[] = [q0, q1, q2, q3];",
+    "for (let i = 0; i < qubits.size(); i++) {",
+    "  if (i % 2 == 0) {",
+    "    qubits[i].h();",
+    "  }",
+    "}",
+    "for (int i = 0; i < qubits.size() - 1; i++) {",
+    "  qubits[i].cx(qubits[i + 1]);",
+    "}",
+    "let out: Measurement = qubits.measureAll();",
+  ].join("\n");
+
+  const sim = executeSource(source, { shots: 512, seed: 42 });
+  assert.equal(sim.numQubits, 4);
+  const probs = sim.outcomes[0].probabilities;
+  assert.ok(Math.abs(probs[0b0000] - 0.25) < 1e-6);
+  assert.ok(Math.abs(probs[0b0011] - 0.25) < 1e-6);
+  assert.ok(Math.abs(probs[0b1100] - 0.25) < 1e-6);
+  assert.ok(Math.abs(probs[0b1111] - 0.25) < 1e-6);
+});
