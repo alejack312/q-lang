@@ -17,6 +17,12 @@ use crate::crypto::bb84::{
     Bb84Config,
 };
 use crate::crypto::protocols::{run_superdense_coding, run_teleportation};
+use crate::iqp::circuit::{
+    build_iqp_circuit, estimate_mmd_gradient_variance, gaussian_mmd_squared_mc,
+    iqp_expectation_exact, iqp_expectation_mc,
+};
+use crate::iqp::hypergraph::Hypergraph;
+use crate::iqp::init::InitScheme;
 use crate::ir::circuit::{Circuit, ReadoutKind};
 use crate::ir::graph::Graph;
 use crate::mbqc::blind::{run_ubqc_protocol1, run_vubqc_verification};
@@ -63,6 +69,7 @@ pub fn dispatch_command(args: &[String]) -> Result<String, String> {
         "crypto" => handle_crypto(&args[1..]),
         "qecc" => handle_qecc(&args[1..]),
         "metrology" => handle_metrology(&args[1..]),
+        "iqp" => handle_iqp(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -1141,6 +1148,242 @@ fn handle_metrology_qfim(args: &[String]) -> Result<String, String> {
         "{{\"theta\":{:.10},\"noise\":{:.8},\"qfim\":[[{:.10},{:.10}],[{:.10},{:.10}]],\"determinant\":{:.10},\"isSymmetric\":{}}}",
         theta, noise, qfim[0][0], qfim[0][1], qfim[1][0], qfim[1][1], det, is_sym
     ))
+}
+
+/// Dispatches `iqp` subcommands for hypergraph inspection, den Nest expectations, locked MMD², and BP variance.
+///
+/// @param args Arguments following `iqp`.
+/// @return JSON payload string or `Err(String)`.
+fn handle_iqp(args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err("Usage: qlang iqp <inspect|expectation|mmd|grad-variance> [flags]".to_string());
+    }
+    match args[0].as_str() {
+        "inspect" => handle_iqp_inspect(&args[1..]),
+        "expectation" => handle_iqp_expectation(&args[1..]),
+        "mmd" => handle_iqp_mmd(&args[1..]),
+        "grad-variance" => handle_iqp_grad_variance(&args[1..]),
+        other => Err(format!("Unknown iqp subcommand '{}'", other)),
+    }
+}
+
+/// Inspects an IQP connectivity hypergraph and optionally emits elementary OpenQASM 3.0.
+///
+/// @param args Family and parameter flags.
+/// @return JSON payload string or `Err(String)`.
+fn handle_iqp_inspect(args: &[String]) -> Result<String, String> {
+    let hg = build_cli_hypergraph(args)?;
+    let include_qasm = args.iter().any(|a| a == "--qasm");
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+    let gens_json: Vec<String> = hg
+        .get_generators()
+        .iter()
+        .map(|row| {
+            let nums: Vec<String> = row.iter().map(|q| q.to_string()).collect();
+            format!("[{}]", nums.join(","))
+        })
+        .collect();
+    let qasm_json = if include_qasm {
+        let theta = InitScheme::small_angle(0.1, seed)?.sample_theta(&hg)?;
+        let circuit = build_iqp_circuit(hg.get_family_name(), &hg, &theta)?;
+        format!("\"{}\"", escape_json_str(&emit_openqasm3(&circuit)))
+    } else {
+        "null".to_string()
+    };
+    Ok(format!(
+        "{{\"family\":\"{}\",\"numQubits\":{},\"numGenerators\":{},\"averageQubitDegree\":{:.10},\"maxGeneratorWeight\":{},\"generators\":[{}],\"openQasm3\":{}}}",
+        escape_json_str(hg.get_family_name()),
+        hg.get_num_qubits(),
+        hg.get_num_generators(),
+        hg.average_qubit_degree(),
+        hg.max_generator_weight(),
+        gens_json.join(","),
+        qasm_json
+    ))
+}
+
+/// Evaluates classical den Nest Monte Carlo (and optional exact) Pauli-Z expectation $\langle Z_a \rangle_{q_\theta}$.
+///
+/// @param args Family, init, `--z-word`, `--samples`, `--exact`, and `--seed` flags.
+/// @return JSON payload string or `Err(String)`.
+fn handle_iqp_expectation(args: &[String]) -> Result<String, String> {
+    let hg = build_cli_hypergraph(args)?;
+    let init = build_cli_init_scheme(args)?;
+    let z_word = parse_csv_usize(get_flag_value(args, "--z-word").as_deref().unwrap_or("0"))?;
+    let samples = get_flag_usize(args, "--samples")?.unwrap_or(2048);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+    let compute_exact = args.iter().any(|a| a == "--exact");
+
+    let theta = init.sample_theta(&hg)?;
+    let est = iqp_expectation_mc(&hg, &theta, &z_word, samples, seed)?;
+    let exact_json = if compute_exact {
+        format!("{:.12}", iqp_expectation_exact(&hg, &theta, &z_word)?)
+    } else {
+        "null".to_string()
+    };
+    Ok(format!(
+        "{{\"family\":\"{}\",\"initScheme\":\"{}\",\"numQubits\":{},\"numGenerators\":{},\"mcValue\":{:.10},\"mcStdError\":{:.10},\"activeGenerators\":{},\"exactValue\":{}}}",
+        escape_json_str(hg.get_family_name()),
+        init.get_name(),
+        hg.get_num_qubits(),
+        hg.get_num_generators(),
+        est.get_value(),
+        est.get_std_error(),
+        est.get_active_generators(),
+        exact_json
+    ))
+}
+
+/// Evaluates the locked Gaussian squared MMD loss $\mathrm{MMD}^2_\sigma(p, q_\theta; G)$.
+///
+/// @param args Family, init, `--sigma`, `--a-samples`, `--z-samples`, and `--seed` flags.
+/// @return JSON payload string or `Err(String)`.
+fn handle_iqp_mmd(args: &[String]) -> Result<String, String> {
+    let hg = build_cli_hypergraph(args)?;
+    let init = build_cli_init_scheme(args)?;
+    let sigma = get_flag_f64(args, "--sigma")?.unwrap_or(1.0);
+    let a_samples = get_flag_usize(args, "--a-samples")?.unwrap_or(128);
+    let z_samples = get_flag_usize(args, "--z-samples")?.unwrap_or(256);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let theta = init.sample_theta(&hg)?;
+    let est = gaussian_mmd_squared_mc(&hg, &theta, &[], sigma, a_samples, z_samples, seed)?;
+    Ok(format!(
+        "{{\"family\":\"{}\",\"initScheme\":\"{}\",\"numQubits\":{},\"numGenerators\":{},\"sigma\":{:.8},\"tau\":{:.10},\"pSigma\":{:.10},\"mmdSquared\":{:.10},\"numASamples\":{},\"numZSamples\":{}}}",
+        escape_json_str(hg.get_family_name()),
+        init.get_name(),
+        hg.get_num_qubits(),
+        hg.get_num_generators(),
+        est.get_sigma(),
+        est.get_tau(),
+        est.get_p_sigma(),
+        est.get_mmd_squared(),
+        est.get_num_a_samples(),
+        est.get_num_z_samples()
+    ))
+}
+
+/// Evaluates the barren-plateau gradient variance $\mathrm{Var}_\theta[\partial_{\theta_i}\mathrm{MMD}^2_\sigma]$.
+///
+/// @param args Family, init, `--sigma`, `--param-index`, `--trials`, `--a-samples`, `--z-samples`, `--seed`.
+/// @return JSON payload string or `Err(String)`.
+fn handle_iqp_grad_variance(args: &[String]) -> Result<String, String> {
+    let hg = build_cli_hypergraph(args)?;
+    let init = build_cli_init_scheme(args)?;
+    let sigma = get_flag_f64(args, "--sigma")?.unwrap_or(1.0);
+    let param_idx = get_flag_usize(args, "--param-index")?.unwrap_or(0);
+    let trials = get_flag_usize(args, "--trials")?.unwrap_or(32);
+    let a_samples = get_flag_usize(args, "--a-samples")?.unwrap_or(64);
+    let z_samples = get_flag_usize(args, "--z-samples")?.unwrap_or(128);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let rep = estimate_mmd_gradient_variance(
+        &hg, &init, &[], sigma, param_idx, trials, a_samples, z_samples, seed,
+    )?;
+    Ok(format!(
+        "{{\"family\":\"{}\",\"initScheme\":\"{}\",\"numQubits\":{},\"numGenerators\":{},\"paramIndex\":{},\"sigma\":{:.8},\"tau\":{:.10},\"numTrials\":{},\"meanGradient\":{:.10},\"gradientVariance\":{:.12},\"gradientStd\":{:.10},\"meanMmdSquared\":{:.10},\"activeObservableFraction\":{:.8}}}",
+        escape_json_str(rep.get_family()),
+        rep.get_init_scheme(),
+        rep.get_num_qubits(),
+        rep.get_num_generators(),
+        rep.get_param_index(),
+        rep.get_sigma(),
+        rep.get_tau(),
+        rep.get_num_trials(),
+        rep.get_mean_gradient(),
+        rep.get_gradient_variance(),
+        rep.get_gradient_std(),
+        rep.get_mean_mmd_squared(),
+        rep.get_active_observable_fraction()
+    ))
+}
+
+/// Builds a `Hypergraph` from CLI/WASM flags (`--family`, `--n`, `--m`, `--avg-degree`, etc.).
+///
+/// @param args Flag slice.
+/// @return Constructed `Hypergraph` or `Err(String)`.
+fn build_cli_hypergraph(args: &[String]) -> Result<Hypergraph, String> {
+    let family = get_flag_value(args, "--family").ok_or("Missing --family flag")?;
+    let n = get_flag_usize(args, "--n")?.ok_or("Missing --n flag")?;
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+    match family.as_str() {
+        "product_state" => Hypergraph::product_state(n),
+        "lattice2d" | "lattice_2d" => Hypergraph::lattice_2d(n),
+        "complete" | "complete_graph" => Hypergraph::complete_graph(n),
+        "erdos_renyi" => {
+            let avg_deg = get_flag_f64(args, "--avg-degree")?.unwrap_or(2.0);
+            Hypergraph::erdos_renyi(n, avg_deg, seed)
+        }
+        "bounded_degree" => {
+            let m = get_flag_usize(args, "--m")?.unwrap_or(n);
+            let max_w = get_flag_usize(args, "--max-weight")?.unwrap_or(3);
+            let max_d = get_flag_usize(args, "--max-degree")?.unwrap_or(4);
+            Hypergraph::bounded_degree(n, m, max_w, max_d, seed)
+        }
+        "dense" => {
+            let m = get_flag_usize(args, "--m")?.unwrap_or(n);
+            let exp_w = get_flag_f64(args, "--expected-weight")?.unwrap_or((n as f64) * 0.5);
+            Hypergraph::dense(n, m, exp_w, seed)
+        }
+        "community" => {
+            let m = get_flag_usize(args, "--m")?.unwrap_or(n);
+            let blocks = get_flag_usize(args, "--blocks")?.unwrap_or(2);
+            let p_in = get_flag_f64(args, "--p-intra")?.unwrap_or(0.6);
+            let p_out = get_flag_f64(args, "--p-inter")?.unwrap_or(0.1);
+            Hypergraph::community(n, m, blocks, p_in, p_out, seed)
+        }
+        "symmetric" => {
+            let m = get_flag_usize(args, "--m")?.unwrap_or(n);
+            let parity = get_flag_value(args, "--parity").unwrap_or_else(|| "even".to_string());
+            Hypergraph::symmetric(n, m, &parity, seed)
+        }
+        other => Err(format!("Unknown hypergraph family '{}'", other)),
+    }
+}
+
+/// Builds an `InitScheme` from CLI/WASM flags (`--init`, `--std`, `--low`, `--high`, `--const`, `--seed`).
+///
+/// @param args Flag slice.
+/// @return Constructed `InitScheme` or `Err(String)`.
+fn build_cli_init_scheme(args: &[String]) -> Result<InitScheme, String> {
+    let scheme = get_flag_value(args, "--init").unwrap_or_else(|| "uniform".to_string());
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+    match scheme.as_str() {
+        "uniform" => {
+            let low = get_flag_f64(args, "--low")?.unwrap_or(-std::f64::consts::PI);
+            let high = get_flag_f64(args, "--high")?.unwrap_or(std::f64::consts::PI);
+            InitScheme::uniform(low, high, seed)
+        }
+        "small_angle" => {
+            let std = get_flag_f64(args, "--std")?.unwrap_or(0.1);
+            InitScheme::small_angle(std, seed)
+        }
+        "zeros" => Ok(InitScheme::Zeros),
+        "constant" => {
+            let val = get_flag_f64(args, "--const")?.unwrap_or(0.1);
+            Ok(InitScheme::Constant(val))
+        }
+        other => Err(format!(
+            "Unknown --init scheme '{}', expected uniform, small_angle, zeros, or constant",
+            other
+        )),
+    }
+}
+
+/// Parses a comma-separated list of non-negative integers (e.g., `"0,2,3"`).
+///
+/// @param raw Comma-separated string.
+/// @return Vector of `usize` indices or `Err(String)`.
+fn parse_csv_usize(raw: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for token in raw.split(',').filter(|s| !s.trim().is_empty()) {
+        let val = token
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid integer '{}' in comma-separated list", token))?;
+        out.push(val);
+    }
+    Ok(out)
 }
 
 /// Builds a `Graph` from command flags (`--kind complete|cycle|hypercube|brickwork|edges`).

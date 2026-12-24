@@ -29,6 +29,7 @@ const EXAMPLE_FILES: &[&str] = &[
     "examples/bell_circuit.ql",
     "examples/graph_state.ql",
     "examples/grover_search.ql",
+    "examples/iqp_circuits.ql",
     "examples/maxcut_and_bv.ql",
     "examples/open_quantum_systems.ql",
     "examples/qft_qpe.ql",

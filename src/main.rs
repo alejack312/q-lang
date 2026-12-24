@@ -55,7 +55,8 @@ fn print_usage() {
          \tqlang alg <maxcut|adiabatic-grover|bv|shor> [flags]\n\
          \tqlang crypto <teleport|superdense|bb84|key-rate|cq-secrecy> [flags]\n\
          \tqlang qecc <inspect|recover|discretize|noise> [flags]\n\
-         \tqlang metrology <scaling|infer|qfim> [flags]"
+         \tqlang metrology <scaling|infer|qfim> [flags]\n\
+         \tqlang iqp <inspect|expectation|mmd|grad-variance> [flags]"
     );
 }
 

@@ -69,6 +69,20 @@ impl TypeChecker {
             },
         );
         root_scope.insert(
+            "Hypergraph".to_string(),
+            Binding {
+                value_type: Type::HypergraphNamespace,
+                ownership: OwnershipState::Available,
+            },
+        );
+        root_scope.insert(
+            "Init".to_string(),
+            Binding {
+                value_type: Type::InitNamespace,
+                ownership: OwnershipState::Available,
+            },
+        );
+        root_scope.insert(
             "DensityMatrix".to_string(),
             Binding {
                 value_type: Type::DensityMatrixNamespace,
@@ -894,6 +908,11 @@ impl TypeChecker {
         match receiver_ty {
             Type::GraphNamespace => self.check_graph_static_method(method, arguments, span),
             Type::Graph => self.check_graph_instance_method(method, arguments, span),
+            Type::HypergraphNamespace => {
+                self.check_hypergraph_static_method(method, arguments, span)
+            }
+            Type::Hypergraph => self.check_hypergraph_instance_method(method, arguments, span),
+            Type::InitNamespace => self.check_init_static_method(method, arguments, span),
             Type::DensityMatrixNamespace => {
                 self.check_density_matrix_static_method(method, arguments, span)
             }
@@ -929,11 +948,24 @@ impl TypeChecker {
         span: Span,
     ) -> Type {
         match method {
-            "complete" | "cycle" | "hypercube" => {
+            "complete" | "cycle" | "hypercube" | "productState" | "lattice2d" => {
                 self.expect_positional_types(
                     &format!("Graph.{}", method),
                     arguments,
                     &[Type::Int],
+                    span,
+                );
+                Type::Graph
+            }
+            "erdosRenyi" => {
+                self.check_named_or_positional(
+                    "Graph.erdosRenyi",
+                    arguments,
+                    &[
+                        ("n", Type::Int, true),
+                        ("avgDegree", Type::Float, true),
+                        ("seed", Type::Int, false),
+                    ],
                     span,
                 );
                 Type::Graph
@@ -1024,6 +1056,32 @@ impl TypeChecker {
                 );
                 Type::Measurement
             }
+            "numVertices" | "numEdges" => {
+                self.expect_positional_types(&format!("Graph.{}", method), arguments, &[], span);
+                Type::Int
+            }
+            "toHypergraph" => {
+                self.expect_positional_types("Graph.toHypergraph", arguments, &[], span);
+                Type::Hypergraph
+            }
+            "iqp" => {
+                self.check_named_or_positional(
+                    "Graph.iqp",
+                    arguments,
+                    &[("init", Type::Init, true)],
+                    span,
+                );
+                Type::Measurement
+            }
+            "toIqpState" => {
+                self.check_named_or_positional(
+                    "Graph.toIqpState",
+                    arguments,
+                    &[("init", Type::Init, true)],
+                    span,
+                );
+                Type::QRegister
+            }
             _ => {
                 self.push_error(
                     SemanticErrorKind::UnknownMethod,
@@ -1033,6 +1091,262 @@ impl TypeChecker {
                 Type::Void
             }
         }
+    }
+
+    /// Type-checks static `Hypergraph.*` connectivity family factories.
+    ///
+    /// @param method Factory method name.
+    /// @param arguments Factory arguments.
+    /// @param span Source span.
+    /// @return `Type::Hypergraph`.
+    fn check_hypergraph_static_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        match method {
+            "productState" | "lattice2d" | "complete" => {
+                self.expect_positional_types(
+                    &format!("Hypergraph.{}", method),
+                    arguments,
+                    &[Type::Int],
+                    span,
+                );
+            }
+            "erdosRenyi" => {
+                self.check_named_or_positional(
+                    "Hypergraph.erdosRenyi",
+                    arguments,
+                    &[
+                        ("n", Type::Int, true),
+                        ("avgDegree", Type::Float, true),
+                        ("seed", Type::Int, false),
+                    ],
+                    span,
+                );
+            }
+            "fromGraph" => {
+                self.expect_positional_types(
+                    "Hypergraph.fromGraph",
+                    arguments,
+                    &[Type::Graph],
+                    span,
+                );
+            }
+            "fromGenerators" => {
+                self.expect_positional_types(
+                    "Hypergraph.fromGenerators",
+                    arguments,
+                    &[
+                        Type::Int,
+                        Type::Array(Box::new(Type::Array(Box::new(Type::Int)))),
+                    ],
+                    span,
+                );
+            }
+            "boundedDegree" => {
+                self.check_named_or_positional(
+                    "Hypergraph.boundedDegree",
+                    arguments,
+                    &[
+                        ("n", Type::Int, true),
+                        ("m", Type::Int, true),
+                        ("maxWeight", Type::Int, true),
+                        ("maxDegree", Type::Int, true),
+                        ("seed", Type::Int, false),
+                    ],
+                    span,
+                );
+            }
+            "dense" => {
+                self.check_named_or_positional(
+                    "Hypergraph.dense",
+                    arguments,
+                    &[
+                        ("n", Type::Int, true),
+                        ("m", Type::Int, true),
+                        ("expectedWeight", Type::Float, true),
+                        ("seed", Type::Int, false),
+                    ],
+                    span,
+                );
+            }
+            "community" => {
+                self.check_named_or_positional(
+                    "Hypergraph.community",
+                    arguments,
+                    &[
+                        ("n", Type::Int, true),
+                        ("m", Type::Int, true),
+                        ("numBlocks", Type::Int, true),
+                        ("pIntra", Type::Float, true),
+                        ("pInter", Type::Float, true),
+                        ("seed", Type::Int, false),
+                    ],
+                    span,
+                );
+            }
+            "symmetric" => {
+                self.check_named_or_positional(
+                    "Hypergraph.symmetric",
+                    arguments,
+                    &[
+                        ("n", Type::Int, true),
+                        ("m", Type::Int, true),
+                        ("parity", Type::String, true),
+                        ("seed", Type::Int, false),
+                    ],
+                    span,
+                );
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("Hypergraph has no static constructor '{}'", method),
+                    span,
+                );
+            }
+        }
+        Type::Hypergraph
+    }
+
+    /// Type-checks instance methods on `Hypergraph` (`iqp`, `toIqpState`, `expectation`, dimensions).
+    ///
+    /// @param method Instance method name.
+    /// @param arguments Method arguments.
+    /// @param span Source span.
+    /// @return Result semantic type.
+    fn check_hypergraph_instance_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        match method {
+            "numQubits" | "numGenerators" => {
+                self.expect_positional_types(
+                    &format!("Hypergraph.{}", method),
+                    arguments,
+                    &[],
+                    span,
+                );
+                Type::Int
+            }
+            "iqp" => {
+                self.check_named_or_positional(
+                    "Hypergraph.iqp",
+                    arguments,
+                    &[("init", Type::Init, true)],
+                    span,
+                );
+                Type::Measurement
+            }
+            "toIqpState" => {
+                self.check_named_or_positional(
+                    "Hypergraph.toIqpState",
+                    arguments,
+                    &[("init", Type::Init, true)],
+                    span,
+                );
+                Type::QRegister
+            }
+            "expectation" => {
+                self.check_named_or_positional(
+                    "Hypergraph.expectation",
+                    arguments,
+                    &[
+                        ("init", Type::Init, true),
+                        ("zWord", Type::Array(Box::new(Type::Int)), true),
+                        ("samples", Type::Int, false),
+                        ("seed", Type::Int, false),
+                    ],
+                    span,
+                );
+                Type::Float
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("Hypergraph has no method '{}'", method),
+                    span,
+                );
+                Type::Void
+            }
+        }
+    }
+
+    /// Type-checks static `Init.*` parameter initialization factories (`I1`–`I3`, zeros, constant, explicit).
+    ///
+    /// @param method Factory name.
+    /// @param arguments Factory arguments.
+    /// @param span Source span.
+    /// @return `Type::Init`.
+    fn check_init_static_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        match method {
+            "uniform" => {
+                self.check_named_or_positional(
+                    "Init.uniform",
+                    arguments,
+                    &[
+                        ("low", Type::Float, false),
+                        ("high", Type::Float, false),
+                        ("seed", Type::Int, false),
+                    ],
+                    span,
+                );
+            }
+            "smallAngle" => {
+                self.check_named_or_positional(
+                    "Init.smallAngle",
+                    arguments,
+                    &[("std", Type::Float, true), ("seed", Type::Int, false)],
+                    span,
+                );
+            }
+            "dataDependent" => {
+                self.check_named_or_positional(
+                    "Init.dataDependent",
+                    arguments,
+                    &[
+                        (
+                            "samples",
+                            Type::Array(Box::new(Type::Array(Box::new(Type::Int)))),
+                            true,
+                        ),
+                        ("scale", Type::Float, false),
+                    ],
+                    span,
+                );
+            }
+            "zeros" => {
+                self.expect_positional_types("Init.zeros", arguments, &[], span);
+            }
+            "constant" => {
+                self.expect_positional_types("Init.constant", arguments, &[Type::Float], span);
+            }
+            "fromValues" => {
+                self.expect_positional_types(
+                    "Init.fromValues",
+                    arguments,
+                    &[Type::Array(Box::new(Type::Float))],
+                    span,
+                );
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("Init has no static constructor '{}'", method),
+                    span,
+                );
+            }
+        }
+        Type::Init
     }
 
     /// Type-checks dot-operator methods on `Array<T>` such as `quantumSearch`.

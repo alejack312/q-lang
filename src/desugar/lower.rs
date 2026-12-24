@@ -13,6 +13,9 @@ use crate::desugar::algorithms::{
     emit_inverse_qft, emit_qft, synthesize_continuous_quantum_walk,
     synthesize_discrete_quantum_walk, synthesize_grover_search, synthesize_qpe,
 };
+use crate::iqp::circuit::{emit_iqp_into, iqp_expectation_mc};
+use crate::iqp::hypergraph::Hypergraph;
+use crate::iqp::init::{default_iqp_seed, InitScheme};
 use crate::ir::circuit::{Amplitude, Circuit, Gate, QubitId, Readout, ReadoutKind};
 use crate::ir::graph::Graph;
 use crate::mbqc::graph_state::emit_graph_state_into;
@@ -88,6 +91,10 @@ enum CompileValue {
     Array(Vec<CompileValue>),
     Graph(Graph),
     GraphNamespace,
+    Hypergraph(Hypergraph),
+    HypergraphNamespace,
+    Init(InitScheme),
+    InitNamespace,
     DensityMatrix(DensityMatrix),
     DensityMatrixNamespace,
     Channel {
@@ -123,6 +130,8 @@ impl Lowerer {
         let mut root = HashMap::new();
         root.insert("pi".to_string(), CompileValue::Float(PI));
         root.insert("Graph".to_string(), CompileValue::GraphNamespace);
+        root.insert("Hypergraph".to_string(), CompileValue::HypergraphNamespace);
+        root.insert("Init".to_string(), CompileValue::InitNamespace);
         root.insert(
             "DensityMatrix".to_string(),
             CompileValue::DensityMatrixNamespace,
@@ -688,6 +697,13 @@ impl Lowerer {
             CompileValue::Graph(graph) => {
                 self.lower_graph_method(&graph, method, arguments, binding_hint, span)
             }
+            CompileValue::HypergraphNamespace => {
+                self.lower_hypergraph_constructor(method, arguments, span)
+            }
+            CompileValue::Hypergraph(hg) => {
+                self.lower_hypergraph_method(&hg, method, arguments, binding_hint, span)
+            }
+            CompileValue::InitNamespace => self.lower_init_constructor(method, arguments, span),
             CompileValue::DensityMatrixNamespace => {
                 self.lower_density_matrix_constructor(method, arguments, span)
             }
@@ -749,6 +765,24 @@ impl Lowerer {
                 let rows = self.expect_usize(arguments[0].get_value(), "brickwork rows", span)?;
                 let cols = self.expect_usize(arguments[1].get_value(), "brickwork cols", span)?;
                 Graph::brickwork(rows, cols).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "productState" => {
+                let n = self.expect_usize(arguments[0].get_value(), "vertex count", span)?;
+                Graph::product_state(n).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "lattice2d" => {
+                let n = self.expect_usize(arguments[0].get_value(), "lattice vertex count", span)?;
+                Graph::lattice_2d(n).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "erdosRenyi" => {
+                let resolved = self.resolve_args(arguments, &["n", "avgDegree", "seed"], span)?;
+                let n = Self::extract_usize(resolved[0].clone().unwrap(), "n", span)?;
+                let avg_deg = Self::extract_float(resolved[1].clone().unwrap(), "avgDegree", span)?;
+                let seed = match &resolved[2] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                Graph::erdos_renyi(n, avg_deg, seed).map_err(|msg| LowerError::new(msg, span))?
             }
             "fromEdges" => {
                 let n = self.expect_usize(arguments[0].get_value(), "vertex count", span)?;
@@ -825,11 +859,300 @@ impl Lowerer {
                     .map_err(|msg| LowerError::new(msg, span))?;
                 Ok(CompileValue::ReadoutRef(name))
             }
+            "numVertices" => Ok(CompileValue::Int(graph.get_num_vertices() as i64)),
+            "numEdges" => Ok(CompileValue::Int(graph.get_num_edges() as i64)),
+            "toHypergraph" => Ok(CompileValue::Hypergraph(Hypergraph::from_graph(graph))),
+            "iqp" => {
+                let hg = Hypergraph::from_graph(graph);
+                self.lower_hypergraph_method(&hg, "iqp", arguments, binding_hint, span)
+            }
+            "toIqpState" => {
+                let hg = Hypergraph::from_graph(graph);
+                self.lower_hypergraph_method(&hg, "toIqpState", arguments, binding_hint, span)
+            }
             _ => Err(LowerError::new(
                 format!("Unknown Graph method '{}'", method),
                 span,
             )),
         }
+    }
+
+    /// Lowers static `Hypergraph.*` connectivity family constructors.
+    ///
+    /// @param method Static factory name.
+    /// @param arguments Constructor arguments.
+    /// @param span Source span.
+    /// @return `CompileValue::Hypergraph` or `Err(LowerError)`.
+    fn lower_hypergraph_constructor(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let hg = match method {
+            "productState" => {
+                let n = self.expect_usize(arguments[0].get_value(), "qubit count", span)?;
+                Hypergraph::product_state(n).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "lattice2d" => {
+                let n = self.expect_usize(arguments[0].get_value(), "lattice qubit count", span)?;
+                Hypergraph::lattice_2d(n).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "complete" => {
+                let n = self.expect_usize(arguments[0].get_value(), "qubit count", span)?;
+                Hypergraph::complete_graph(n).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "erdosRenyi" => {
+                let resolved = self.resolve_args(arguments, &["n", "avgDegree", "seed"], span)?;
+                let n = Self::extract_usize(resolved[0].clone().unwrap(), "n", span)?;
+                let avg_deg = Self::extract_float(resolved[1].clone().unwrap(), "avgDegree", span)?;
+                let seed = match &resolved[2] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                Hypergraph::erdos_renyi(n, avg_deg, seed)
+                    .map_err(|msg| LowerError::new(msg, span))?
+            }
+            "fromGraph" => {
+                let val = self.lower_expr(arguments[0].get_value(), None)?;
+                let CompileValue::Graph(graph) = val else {
+                    return Err(LowerError::new("Expected Graph for Hypergraph.fromGraph", span));
+                };
+                Hypergraph::from_graph(&graph)
+            }
+            "fromGenerators" => {
+                let n = self.expect_usize(arguments[0].get_value(), "qubit count", span)?;
+                let raw_rows = self.lower_expr(arguments[1].get_value(), None)?;
+                let rows = Self::extract_usize_rows(raw_rows, "generators", span)?;
+                Hypergraph::from_generators(n, &rows, "custom")
+                    .map_err(|msg| LowerError::new(msg, span))?
+            }
+            "boundedDegree" => {
+                let resolved = self.resolve_args(
+                    arguments,
+                    &["n", "m", "maxWeight", "maxDegree", "seed"],
+                    span,
+                )?;
+                let n = Self::extract_usize(resolved[0].clone().unwrap(), "n", span)?;
+                let m = Self::extract_usize(resolved[1].clone().unwrap(), "m", span)?;
+                let max_w = Self::extract_usize(resolved[2].clone().unwrap(), "maxWeight", span)?;
+                let max_d = Self::extract_usize(resolved[3].clone().unwrap(), "maxDegree", span)?;
+                let seed = match &resolved[4] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                Hypergraph::bounded_degree(n, m, max_w, max_d, seed)
+                    .map_err(|msg| LowerError::new(msg, span))?
+            }
+            "dense" => {
+                let resolved =
+                    self.resolve_args(arguments, &["n", "m", "expectedWeight", "seed"], span)?;
+                let n = Self::extract_usize(resolved[0].clone().unwrap(), "n", span)?;
+                let m = Self::extract_usize(resolved[1].clone().unwrap(), "m", span)?;
+                let exp_w =
+                    Self::extract_float(resolved[2].clone().unwrap(), "expectedWeight", span)?;
+                let seed = match &resolved[3] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                Hypergraph::dense(n, m, exp_w, seed).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "community" => {
+                let resolved = self.resolve_args(
+                    arguments,
+                    &["n", "m", "numBlocks", "pIntra", "pInter", "seed"],
+                    span,
+                )?;
+                let n = Self::extract_usize(resolved[0].clone().unwrap(), "n", span)?;
+                let m = Self::extract_usize(resolved[1].clone().unwrap(), "m", span)?;
+                let blocks = Self::extract_usize(resolved[2].clone().unwrap(), "numBlocks", span)?;
+                let p_in = Self::extract_float(resolved[3].clone().unwrap(), "pIntra", span)?;
+                let p_out = Self::extract_float(resolved[4].clone().unwrap(), "pInter", span)?;
+                let seed = match &resolved[5] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                Hypergraph::community(n, m, blocks, p_in, p_out, seed)
+                    .map_err(|msg| LowerError::new(msg, span))?
+            }
+            "symmetric" => {
+                let resolved =
+                    self.resolve_args(arguments, &["n", "m", "parity", "seed"], span)?;
+                let n = Self::extract_usize(resolved[0].clone().unwrap(), "n", span)?;
+                let m = Self::extract_usize(resolved[1].clone().unwrap(), "m", span)?;
+                let parity = match resolved[2].clone().unwrap() {
+                    CompileValue::String(s) => s,
+                    _ => return Err(LowerError::new("Expected String for parity", span)),
+                };
+                let seed = match &resolved[3] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                Hypergraph::symmetric(n, m, &parity, seed)
+                    .map_err(|msg| LowerError::new(msg, span))?
+            }
+            _ => {
+                return Err(LowerError::new(
+                    format!("Unknown Hypergraph constructor '{}'", method),
+                    span,
+                ));
+            }
+        };
+        Ok(CompileValue::Hypergraph(hg))
+    }
+
+    /// Lowers instance methods on `Hypergraph` (`numQubits`, `numGenerators`, `iqp`, `toIqpState`, `expectation`).
+    ///
+    /// @param hg Receiver `Hypergraph`.
+    /// @param method Method name.
+    /// @param arguments Method arguments.
+    /// @param binding_hint Optional enclosing `let` name.
+    /// @param span Source span.
+    /// @return Resulting `CompileValue` or `Err(LowerError)`.
+    fn lower_hypergraph_method(
+        &mut self,
+        hg: &Hypergraph,
+        method: &str,
+        arguments: &[CallArgument],
+        binding_hint: Option<&str>,
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        match method {
+            "numQubits" => Ok(CompileValue::Int(hg.get_num_qubits() as i64)),
+            "numGenerators" => Ok(CompileValue::Int(hg.get_num_generators() as i64)),
+            "toIqpState" => {
+                let resolved = self.resolve_args(arguments, &["init"], span)?;
+                let init = Self::extract_init(resolved[0].clone().unwrap(), span)?;
+                let theta = init
+                    .sample_theta(hg)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                let qubits = self.circuit.allocate_register(hg.get_num_qubits());
+                emit_iqp_into(&mut self.circuit, &qubits, hg, &theta)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::QRegister(qubits))
+            }
+            "iqp" => {
+                let resolved = self.resolve_args(arguments, &["init"], span)?;
+                let init = Self::extract_init(resolved[0].clone().unwrap(), span)?;
+                let theta = init
+                    .sample_theta(hg)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                let qubits = self.circuit.allocate_register(hg.get_num_qubits());
+                emit_iqp_into(&mut self.circuit, &qubits, hg, &theta)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                let name = self.allocate_readout_name(binding_hint, "iqp");
+                self.circuit
+                    .push_readout(Readout::new(name.clone(), qubits, ReadoutKind::Bitstring));
+                Ok(CompileValue::ReadoutRef(name))
+            }
+            "expectation" => {
+                let resolved =
+                    self.resolve_args(arguments, &["init", "zWord", "samples", "seed"], span)?;
+                let init = Self::extract_init(resolved[0].clone().unwrap(), span)?;
+                let z_word = Self::extract_usize_vec(resolved[1].clone().unwrap(), "zWord", span)?;
+                let num_samples = match &resolved[2] {
+                    Some(v) => Self::extract_usize(v.clone(), "samples", span)?,
+                    None => 2048,
+                };
+                let seed = match &resolved[3] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                let theta = init
+                    .sample_theta(hg)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                let est = iqp_expectation_mc(hg, &theta, &z_word, num_samples, seed)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(est.get_value()))
+            }
+            _ => Err(LowerError::new(
+                format!("Unknown Hypergraph method '{}'", method),
+                span,
+            )),
+        }
+    }
+
+    /// Lowers static `Init.*` parameter initialization factories.
+    ///
+    /// @param method Factory method name.
+    /// @param arguments Factory arguments.
+    /// @param span Source span.
+    /// @return `CompileValue::Init` or `Err(LowerError)`.
+    fn lower_init_constructor(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let init = match method {
+            "uniform" => {
+                let resolved = self.resolve_args(arguments, &["low", "high", "seed"], span)?;
+                let low = match &resolved[0] {
+                    Some(v) => Self::extract_float(v.clone(), "low", span)?,
+                    None => -PI,
+                };
+                let high = match &resolved[1] {
+                    Some(v) => Self::extract_float(v.clone(), "high", span)?,
+                    None => PI,
+                };
+                let seed = match &resolved[2] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                InitScheme::uniform(low, high, seed).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "smallAngle" => {
+                let resolved = self.resolve_args(arguments, &["std", "seed"], span)?;
+                let std = Self::extract_float(resolved[0].clone().unwrap(), "std", span)?;
+                let seed = match &resolved[1] {
+                    Some(v) => Self::extract_u64(v.clone(), "seed", span)?,
+                    None => default_iqp_seed(),
+                };
+                InitScheme::small_angle(std, seed).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "dataDependent" => {
+                let resolved = self.resolve_args(arguments, &["samples", "scale"], span)?;
+                let raw_rows =
+                    Self::extract_usize_rows(resolved[0].clone().unwrap(), "samples", span)?;
+                let mut byte_rows = Vec::with_capacity(raw_rows.len());
+                for row in raw_rows {
+                    let mut bits = Vec::with_capacity(row.len());
+                    for val in row {
+                        if val > 1 {
+                            return Err(LowerError::new(
+                                format!("Init.dataDependent expects binary 0/1 samples, got {}", val),
+                                span,
+                            ));
+                        }
+                        bits.push(val as u8);
+                    }
+                    byte_rows.push(bits);
+                }
+                let scale = match &resolved[1] {
+                    Some(v) => Self::extract_float(v.clone(), "scale", span)?,
+                    None => 0.1,
+                };
+                InitScheme::data_dependent(byte_rows, scale)
+                    .map_err(|msg| LowerError::new(msg, span))?
+            }
+            "zeros" => InitScheme::Zeros,
+            "constant" => {
+                let val = self.expect_float(arguments[0].get_value(), "constant value", span)?;
+                InitScheme::Constant(val)
+            }
+            "fromValues" => {
+                let raw = self.lower_expr(arguments[0].get_value(), None)?;
+                let vals = Self::extract_float_vec(raw, "parameter values", span)?;
+                InitScheme::explicit(vals).map_err(|msg| LowerError::new(msg, span))?
+            }
+            _ => {
+                return Err(LowerError::new(
+                    format!("Unknown Init constructor '{}'", method),
+                    span,
+                ));
+            }
+        };
+        Ok(CompileValue::Init(init))
     }
 
     /// Lowers `array.quantumSearch(...)` and `array.length()`.
@@ -2403,6 +2726,59 @@ impl Lowerer {
                 span,
             )),
         }
+    }
+
+    /// Extracts a non-negative `u64` seed from a `CompileValue::Int`.
+    ///
+    /// @param value Evaluated compile-time value.
+    /// @param role Contextual label.
+    /// @param span Source span.
+    /// @return `u64` value or `Err(LowerError)`.
+    fn extract_u64(value: CompileValue, role: &str, span: Span) -> Result<u64, LowerError> {
+        match value {
+            CompileValue::Int(n) if n >= 0 => Ok(n as u64),
+            CompileValue::Int(n) => Err(LowerError::new(
+                format!("Expected non-negative Int for {}, got {}", role, n),
+                span,
+            )),
+            _ => Err(LowerError::new(format!("Expected Int for {}", role), span)),
+        }
+    }
+
+    /// Extracts an `InitScheme` from a `CompileValue::Init`.
+    ///
+    /// @param value Evaluated compile-time value.
+    /// @param span Source span.
+    /// @return `InitScheme` or `Err(LowerError)`.
+    fn extract_init(value: CompileValue, span: Span) -> Result<InitScheme, LowerError> {
+        match value {
+            CompileValue::Init(scheme) => Ok(scheme),
+            _ => Err(LowerError::new("Expected Init value", span)),
+        }
+    }
+
+    /// Extracts a 2D `Vec<Vec<usize>>` from an `Array<Array<Int>>` literal.
+    ///
+    /// @param value Evaluated 2D array value.
+    /// @param role Contextual label.
+    /// @param span Source span.
+    /// @return Vector of `Vec<usize>` rows or `Err(LowerError)`.
+    fn extract_usize_rows(
+        value: CompileValue,
+        role: &str,
+        span: Span,
+    ) -> Result<Vec<Vec<usize>>, LowerError> {
+        let CompileValue::Array(rows) = value else {
+            return Err(LowerError::new(
+                format!("Expected Array<Array<Int>> for {}", role),
+                span,
+            ));
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(Self::extract_usize_vec(row, role, span)?);
+        }
+        Ok(out)
     }
 
     /// Extracts undirected edge pairs `(u, v)` from an `Array<Array<Int>>` value.

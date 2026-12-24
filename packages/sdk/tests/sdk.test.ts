@@ -26,6 +26,7 @@ import {
   executeSource,
   getActiveBackend,
   Graph,
+  Hypergraph,
   initWasm,
   MbqcPattern,
   QlangWasmRuntime,
@@ -594,4 +595,55 @@ test("C/Java/TS for-loops, QRegister.size(), Qubit[] packing, and Qubit dot-gate
   assert.ok(Math.abs(probs[0b0011] - 0.25) < 1e-6);
   assert.ok(Math.abs(probs[0b1100] - 0.25) < 1e-6);
   assert.ok(Math.abs(probs[0b1111] - 0.25) < 1e-6);
+});
+
+test("Hypergraph SMART connectivities, Init schemes, den Nest expectation, and MMD gradient variance run in WASM", () => {
+  assert.throws(() => Hypergraph.lattice2d(6), /perfect square/);
+  assert.throws(() => Graph.lattice2d(6), /perfect square/);
+  assert.equal(Graph.productState(4).getEdges().length, 0);
+  assert.equal(Graph.lattice2d(9).getEdges().length, 12);
+
+  const lat9 = Hypergraph.lattice2d(9).inspect({ includeQasm: true });
+  assert.equal(lat9.numQubits, 9);
+  assert.equal(lat9.numGenerators, 12);
+  assert.equal(lat9.maxGeneratorWeight, 2);
+  assert.ok(lat9.openQasm3 !== null && lat9.openQasm3.startsWith("OPENQASM 3.0;"));
+
+  // Exact vs MC den Nest expectation on K_6
+  const expK6 = Hypergraph.complete(6).expectation({
+    init: "small_angle",
+    std: 0.15,
+    zWord: [0, 3],
+    samples: 2048,
+    exact: true,
+    seed: 42,
+  });
+  assert.ok(expK6.exactValue !== null);
+  assert.ok(Math.abs(expK6.mcValue - expK6.exactValue) < 4.5 * expK6.mcStdError + 0.04);
+
+  // 25-qubit sparse Erdos-Renyi classical den Nest + locked Gaussian MMD² directly in WASM!
+  const er25 = Hypergraph.erdosRenyi(25, 2.0, 42);
+  const mmd = er25.mmdSquared({
+    init: "small_angle",
+    std: 0.1,
+    sigma: 1.5,
+    aSamples: 48,
+    zSamples: 64,
+    seed: 7,
+  });
+  assert.equal(mmd.numQubits, 25);
+  assert.ok(Math.abs(mmd.tau - Math.tanh(1 / (4 * 1.5 * 1.5))) < 1e-8);
+  assert.ok(mmd.mmdSquared >= 0);
+
+  const gv = Hypergraph.lattice2d(9).gradientVariance({
+    init: "uniform",
+    sigma: 1.5,
+    paramIndex: 0,
+    trials: 16,
+    aSamples: 32,
+    zSamples: 64,
+    seed: 42,
+  });
+  assert.equal(gv.numGenerators, 12);
+  assert.ok(gv.gradientVariance > 0);
 });

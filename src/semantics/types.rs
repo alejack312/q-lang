@@ -19,6 +19,8 @@ pub enum Type {
     Bool,
     String,
     Graph,
+    Hypergraph,
+    Init,
     Qubit,
     QRegister,
     DensityMatrix,
@@ -31,6 +33,10 @@ pub enum Type {
     Void,
     /// Namespace sentinel representing the static `Graph` type constructor.
     GraphNamespace,
+    /// Namespace sentinel representing the static `Hypergraph` type constructor.
+    HypergraphNamespace,
+    /// Namespace sentinel representing the static `Init` type constructor.
+    InitNamespace,
     /// Namespace sentinel representing the static `DensityMatrix` type constructor.
     DensityMatrixNamespace,
     /// Namespace sentinel representing the static `Channel` type constructor.
@@ -52,6 +58,8 @@ impl Type {
             TypeAnnotation::Bool => Type::Bool,
             TypeAnnotation::String => Type::String,
             TypeAnnotation::Graph => Type::Graph,
+            TypeAnnotation::Hypergraph => Type::Hypergraph,
+            TypeAnnotation::Init => Type::Init,
             TypeAnnotation::Qubit => Type::Qubit,
             TypeAnnotation::QRegister => Type::QRegister,
             TypeAnnotation::DensityMatrix => Type::DensityMatrix,
@@ -124,6 +132,8 @@ impl fmt::Display for Type {
             Type::Bool => write!(f, "Bool"),
             Type::String => write!(f, "String"),
             Type::Graph => write!(f, "Graph"),
+            Type::Hypergraph => write!(f, "Hypergraph"),
+            Type::Init => write!(f, "Init"),
             Type::Qubit => write!(f, "Qubit"),
             Type::QRegister => write!(f, "QRegister"),
             Type::DensityMatrix => write!(f, "DensityMatrix"),
@@ -135,6 +145,8 @@ impl fmt::Display for Type {
             Type::PhaseResult => write!(f, "PhaseResult"),
             Type::Void => write!(f, "Void"),
             Type::GraphNamespace => write!(f, "Graph (namespace)"),
+            Type::HypergraphNamespace => write!(f, "Hypergraph (namespace)"),
+            Type::InitNamespace => write!(f, "Init (namespace)"),
             Type::DensityMatrixNamespace => write!(f, "DensityMatrix (namespace)"),
             Type::ChannelNamespace => write!(f, "Channel (namespace)"),
             Type::PovmNamespace => write!(f, "POVM (namespace)"),

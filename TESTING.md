@@ -73,13 +73,14 @@ Every non-trivial bug discovered during implementation or white-box code review 
 | `tests/quantum_cryptography_tests.rs` | 4-branch Quantum Teleportation, Superdense Coding, full BB84 QKD (honest, noisy, eavesdropped abort), Devetak–Winter & intercept-resend rates, cq-state Holevo $\chi$ & trace-distance secrecy | 5 |
 | `tests/qecc_stabilizer_codes_tests.rs` | Knill–Laflamme conditions, exhaustive Pauli recovery, continuous-rotation discretization, and noisy-channel break-even advantage for 3-, 5-, 7-, and 9-qubit codes | 4 |
 | `tests/quantum_metrology_tests.rs` | SLD equation & CFI saturation, SQL vs. Heisenberg noisy scaling & QFI convexity, multi-parameter Bloch QFIM, Frequentist MLE & Bayesian inference vs. QCRB | 4 |
+| `tests/iqp_circuits_and_connectivities_tests.rs` | SMART Four & legacy hypergraph invariants, `Statevector` vs. den Nest differential oracle, `I1`/`I2`/`I3` initializations, `.ql` IQP surface syntax, and 25-qubit locked Gaussian MMD² / gradient variance | 4 |
 | `tests/wasm_dispatch_tests.rs` | Binary argument framing codec, truncation errors, in-memory framed dispatch across subsystems, and raw C-ABI memory allocation/dispatch exports | 3 |
 
 ### TypeScript SDK & WebAssembly Test Suite (`packages/sdk/tests/`)
 
 | File | Level & Focus | Tests |
 | :--- | :--- | :---: |
-| `packages/sdk/tests/sdk.test.ts` | End-to-end `@q-lang/sdk` dot-operator suite executed in-process on `q_lang.wasm`, native CLI parity checks, zero-`node:*`-import browser compatibility guard, boundary validation rejections, and isolated mock `WebAssembly.Instance` memory-ownership verification | 29 |
+| `packages/sdk/tests/sdk.test.ts` | End-to-end `@q-lang/sdk` dot-operator suite executed in-process on `q_lang.wasm`, native CLI parity checks, zero-`node:*`-import browser compatibility guard, boundary validation rejections, isolated mock `WebAssembly.Instance` memory-ownership verification, C/Java/TS loops + Qubit dot-gates, and 25-qubit IQP / MMD² / gradient variance | 31 |
 
 ---
 

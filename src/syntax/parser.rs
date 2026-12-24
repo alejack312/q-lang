@@ -394,6 +394,8 @@ impl Parser {
             "Bool" => Ok(TypeAnnotation::Bool),
             "String" => Ok(TypeAnnotation::String),
             "Graph" => Ok(TypeAnnotation::Graph),
+            "Hypergraph" => Ok(TypeAnnotation::Hypergraph),
+            "Init" => Ok(TypeAnnotation::Init),
             "Qubit" => {
                 if self.match_kind(&TokenKind::LBracket) {
                     self.expect(&TokenKind::RBracket)?;

@@ -98,6 +98,7 @@
     <section class="card">
       <div class="toolbar">
         <select id="preset" aria-label="Example preset">
+          <option value="iqp">IQP 2D Lattice + Small-Angle Init</option>
           <option value="chain">Entangling Chain (C/TS Loops + Qubit Dot-Gates)</option>
           <option value="walk">Quantum Walk on K4</option>
           <option value="open">Open Quantum Systems (Noisy Bell + USD POVM)</option>
@@ -118,6 +119,7 @@
 
   <script type="module">
     const PRESETS = {
+      iqp: `// IQP Circuit on 2D ZZ Lattice + Sparse Erdos-Renyi + Small-Angle Initialization\nlet lattice: Graph = Graph.lattice2d(4);\nlet er: Graph = Graph.erdosRenyi(4, avgDegree: 2.0, seed: 42);\nlet init: Init = Init.smallAngle(std: 0.2, seed: 7);\n\nlet lat_out: Measurement = lattice.iqp(init: init);\nlet er_out: Measurement = er.iqp(init: init);`,
       chain: `// High-level C/Java/TS-style loops, QRegister.size(), and Qubit dot-operator gates\nlet qubits: QRegister = QRegister(6);\n\nfor (let i = 0; i < qubits.size(); i++) {\n  if (i % 2 == 0) {\n    qubits[i].h();\n  }\n}\n\nfor (int i = 0; i < qubits.size() - 1; i++) {\n  qubits[i].cx(qubits[i + 1]);\n}\n\nlet out: Measurement = qubits.measureAll();`,
       walk: `// Discrete & continuous quantum walk on complete graph K4\nlet g: Graph = Graph.complete(4);\nlet discrete: WalkResult = g.quantumWalk(marked: [3], steps: 2);\nlet continuous: WalkResult = g.continuousQuantumWalk(marked: [2], time: pi);`,
       open: `// First-class Open Quantum Systems: DensityMatrix, Channel, POVM\nlet depol: Channel = Channel.depolarizing(0.15);\nlet damp: Channel = Channel.amplitudeDamping(0.2);\nlet usd: POVM = POVM.usdZeroVsPlus();\n\nlet bell: DensityMatrix = DensityMatrix.bellPhiPlus();\nlet noisy_dm: DensityMatrix = bell.apply(depol.tensor(damp));\n\nlet q0: Qubit = Qubit();\nlet q1: Qubit = Qubit();\nh(q0);\ncx(q0, q1);\nif (!noisy_dm.isPpt(2, 2)) {\n  depol.apply(q0);\n  damp.apply(q1);\n}\nlet noisy_bell: Measurement = measure(q0, q1);\n\nlet probe: Qubit = Qubit();\nh(probe);\nlet usd_plus: Measurement = probe.measurePovm(usd);`,

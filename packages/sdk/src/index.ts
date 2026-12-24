@@ -277,6 +277,47 @@ export class Graph {
   }
 
   /**
+   * Creates the edgeless $n$-vertex product-state baseline graph (weight-1 IQP generators).
+   *
+   * @param numVertices Number of vertices ($n \ge 1$).
+   * @return Immutable `Graph`.
+   */
+  public static productState(numVertices: number): Graph {
+    if (!Number.isInteger(numVertices) || numVertices < 1) {
+      throw new Error(`Graph.productState requires an integer >= 1, got ${numVertices}`);
+    }
+    return new Graph(numVertices, [], `Graph.productState(${numVertices})`);
+  }
+
+  /**
+   * Creates the strict open-boundary 2D $L \times L$ ZZ square lattice ($n = L^2 \ge 4$).
+   *
+   * @param numVertices Perfect-square vertex count $n = L^2$ (e.g., 4, 9, 16).
+   * @return Immutable `Graph`.
+   */
+  public static lattice2d(numVertices: number): Graph {
+    const side = Math.round(Math.sqrt(numVertices));
+    if (!Number.isInteger(numVertices) || side < 2 || side * side !== numVertices) {
+      throw new Error(
+        `Graph.lattice2d requires a perfect square >= 4 (e.g., 4, 9, 16), got ${numVertices}`,
+      );
+    }
+    const edges: [number, number][] = [];
+    for (let r = 0; r < side; r += 1) {
+      for (let c = 0; c < side; c += 1) {
+        const q = r * side + c;
+        if (c + 1 < side) {
+          edges.push([q, q + 1]);
+        }
+        if (r + 1 < side) {
+          edges.push([q, q + side]);
+        }
+      }
+    }
+    return new Graph(numVertices, edges, `Graph.lattice2d(${numVertices})`);
+  }
+
+  /**
    * Creates an arbitrary simple undirected graph from a vertex count and edge pairs.
    *
    * @param numVertices Number of vertices ($\ge 1$).
@@ -703,6 +744,19 @@ export {
   type PhaseInferenceOptions,
   type PhaseInferenceOutcome,
 } from "./metrology.ts";
+
+export {
+  Hypergraph,
+  type HypergraphInspection,
+  type IqpConnectivityFamily,
+  type IqpExpectationOptions,
+  type IqpExpectationOutcome,
+  type IqpGradientVarianceOptions,
+  type IqpGradientVarianceOutcome,
+  type IqpInitName,
+  type IqpMmdOptions,
+  type IqpMmdOutcome,
+} from "./iqp.ts";
 
 export {
   getActiveBackend,

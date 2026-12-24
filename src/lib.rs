@@ -16,6 +16,7 @@ pub mod codegen;
 pub mod crypto;
 pub mod desugar;
 pub mod dispatch;
+pub mod iqp;
 pub mod ir;
 pub mod mbqc;
 pub mod metrology;

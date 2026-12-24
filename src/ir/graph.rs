@@ -6,6 +6,7 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends std::collections::BTreeSet
 
+use crate::simulator::sampler::Sampler;
 use std::collections::BTreeSet;
 
 /// Number of power-iteration steps used to estimate the spectral radius of a graph Laplacian.
@@ -149,6 +150,78 @@ impl Graph {
                 for r in (1..(rows - 1)).step_by(2) {
                     edges.push((r * cols + c, (r + 1) * cols + c));
                     edges.push((r * cols + c + 1, (r + 1) * cols + c + 1));
+                }
+            }
+        }
+        Self::from_edges(num_vertices, &edges)
+    }
+
+    /// Constructs the edgeless $n$-vertex product-state baseline graph (weight-1 generators when lifted to IQP).
+    ///
+    /// @param num_vertices Number of vertices $n \ge 1$.
+    /// @return `Ok(Graph)` or `Err(String)` when $n = 0$.
+    pub fn product_state(num_vertices: usize) -> Result<Self, String> {
+        Self::from_edges(num_vertices, &[])
+    }
+
+    /// Constructs the strict open-boundary 2D $L \times L$ ZZ square lattice ($n = L^2$, $2L(L-1)$ edges).
+    ///
+    /// Fails fast on non-square vertex counts to preserve exact 2D nearest-neighbor geometry.
+    ///
+    /// @param num_vertices Total vertex count $n = L^2$ with $L \ge 2$ (e.g., 4, 9, 16, 25).
+    /// @return `Ok(Graph)` or `Err(String)` if `num_vertices` is not a perfect square $\ge 4$.
+    pub fn lattice_2d(num_vertices: usize) -> Result<Self, String> {
+        let side = (num_vertices as f64).sqrt().round() as usize;
+        if side < 2 || side * side != num_vertices {
+            return Err(format!(
+                "2D lattice requires a perfect square n >= 4 (e.g., 4, 9, 16), got {}",
+                num_vertices
+            ));
+        }
+        let mut edges = Vec::with_capacity(2 * side * (side - 1));
+        for row in 0..side {
+            for col in 0..side {
+                let q = row * side + col;
+                if col + 1 < side {
+                    edges.push((q, q + 1));
+                }
+                if row + 1 < side {
+                    edges.push((q, q + side));
+                }
+            }
+        }
+        Self::from_edges(num_vertices, &edges)
+    }
+
+    /// Constructs a calibrated sparse Erdős–Rényi random graph $G_{ER}(n, p)$ with bounded expected degree.
+    ///
+    /// Uses edge probability $p = \min(1, c / n)$ where `avg_degree` is the target degree constant $c$,
+    /// ensuring the graph remains sparse as $n$ scales (matching `Erdos-Renyi Family.md`).
+    ///
+    /// @param num_vertices Number of vertices $n \ge 2$.
+    /// @param avg_degree Target expected degree constant $c \ge 0$.
+    /// @param seed Deterministic PRNG seed for reproducible edge draws.
+    /// @return `Ok(Graph)` or `Err(String)` on invalid `num_vertices` or negative/non-finite `avg_degree`.
+    pub fn erdos_renyi(num_vertices: usize, avg_degree: f64, seed: u64) -> Result<Self, String> {
+        if num_vertices < 2 {
+            return Err(format!(
+                "Erdos-Renyi graph requires at least 2 vertices, got {}",
+                num_vertices
+            ));
+        }
+        if !avg_degree.is_finite() || avg_degree < 0.0 {
+            return Err(format!(
+                "Erdos-Renyi avg_degree must be finite and >= 0, got {}",
+                avg_degree
+            ));
+        }
+        let edge_prob = (avg_degree / (num_vertices as f64)).min(1.0);
+        let mut sampler = Sampler::from_seed(seed);
+        let mut edges = Vec::new();
+        for u in 0..num_vertices {
+            for v in (u + 1)..num_vertices {
+                if sampler.next_unit_f64() < edge_prob {
+                    edges.push((u, v));
                 }
             }
         }
