@@ -8,7 +8,7 @@
   - Project Lead / Language Architect (Ramiro Labs) — Vision, quantum algorithm requirements, language ergonomics, CSCI 1260 / CSCI 1730 / CS0320 standards alignment.
   - AI Pair Programmer (Google Antigravity) — Compiler frontend, affine type checker, algorithm synthesis, optimizer, statevector simulator, OpenQASM 3.0 / TypeScript emitters, SDK, and test suites.
 - **Estimated Total Time:** ~3 hours for v0.1.0 design, implementation, verification, and documentation.
-- **Repository Link:** Local open-source repository scaffolded at `C:\Users\cuqui\.gemini\antigravity\scratch\q-lang` (ready for `git remote add origin <your-github-url>` once the final language name is chosen).
+- **Repository Link:** https://github.com/alejack312/q-lang
 
 ## Collaborators & Citations
 
@@ -206,7 +206,8 @@ For the full testing philosophy, behavioral/coverage/differential/fuzz/performan
 ### Build the Compiler, Native Simulator & WebAssembly (`wasm32`) Module
 
 ```powershell
-cd C:\Users\cuqui\.gemini\antigravity\scratch\q-lang
+git clone https://github.com/alejack312/q-lang.git
+cd q-lang
 cargo build --release
 cargo build --lib --release --target wasm32-unknown-unknown
 Copy-Item target\wasm32-unknown-unknown\release\q_lang.wasm packages\sdk\wasm\q_lang.wasm -Force
