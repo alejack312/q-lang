@@ -21,14 +21,17 @@ import {
   compareSqlVsHeisenberg,
   compileToOpenQasm,
   DensityMatrix,
+  encodeFramedArgs,
   evaluateBlochQfim,
   executeSource,
   getActiveBackend,
   Graph,
   initWasm,
   MbqcPattern,
+  QlangWasmRuntime,
   QuantumChannel,
   QuantumRegister,
+  QuantumSpace,
   quantumSpace,
   runAdiabaticGrover,
   runBb84,
@@ -459,4 +462,109 @@ test("initWasm runs @q-lang/sdk purely in WebAssembly with native CLI parity and
       `packages/sdk/src/${file} must not contain static node:* imports so browsers can bundle it`,
     );
   }
+});
+
+test("SDK rejects invalid boundary arguments across Graph, QuantumSpace, QuantumRegister, and QIT", () => {
+  assert.throws(() => Graph.complete(1), />= 2/);
+  assert.throws(() => Graph.cycle(2), />= 3/);
+  assert.throws(() => Graph.hypercube(0), /1\.\.10/);
+  assert.throws(() => Graph.hypercube(11), /1\.\.10/);
+  assert.throws(() => Graph.brickwork(1, 5), /rows >= 2/);
+  assert.throws(() => Graph.brickwork(2, 4), /cols >= 5/);
+  assert.throws(() => Graph.fromEdges(0, []), /numVertices >= 1/);
+  assert.throws(() => Graph.fromEdges(2, [[0, 5]]), /out of bounds/);
+  assert.throws(() => new QuantumSpace(["only-one"]), /at least 2/);
+  assert.throws(() => new QuantumRegister(0), /positive integer/);
+  assert.throws(() => DensityMatrix.werner(1.5), /\[0, 1\]/);
+  assert.throws(() => DensityMatrix.werner(Number.NaN), /\[0, 1\]/);
+  assert.throws(() => QuantumChannel.depolarizing(-0.1), /\[0, 1\]/);
+  assert.throws(() => QuantumChannel.amplitudeDamping(Number.NaN), /\[0, 1\]/);
+  assert.throws(() => QuantumChannel.phaseDamping(Number.POSITIVE_INFINITY), /\[0, 1\]/);
+});
+
+test("QlangWasmRuntime mock-instance isolation verifies framing and alloc/dealloc ownership on ok and error paths", () => {
+  // Missing export guard
+  assert.throws(
+    () => QlangWasmRuntime.fromInstance({ exports: {} } as unknown as WebAssembly.Instance),
+    /missing export/,
+  );
+
+  // Mock WebAssembly.Instance verifying exact binary framing and memory deallocation even on error
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let nextOffset = 1024;
+  let allocCount = 0;
+  let deallocCount = 0;
+  let lastDecodedArgs: string[] = [];
+  let responseBytes = new Uint8Array();
+  const resultOffset = 32768;
+  const versionBytes = encoder.encode("0.1.0-mock");
+  new Uint8Array(memory.buffer, 64, versionBytes.byteLength).set(versionBytes);
+
+  const mockExports = {
+    memory,
+    qlang_alloc(size: number): number {
+      allocCount += 1;
+      const ptr = nextOffset;
+      nextOffset += Math.max(size, 1);
+      return ptr;
+    },
+    qlang_dealloc(_ptr: number, _size: number): void {
+      deallocCount += 1;
+    },
+    qlang_dispatch(ptr: number, len: number): number {
+      const view = new DataView(memory.buffer, ptr, len);
+      const count = view.getUint32(0, true);
+      let cursor = 4;
+      lastDecodedArgs = [];
+      for (let i = 0; i < count; i += 1) {
+        const argLen = view.getUint32(cursor, true);
+        cursor += 4;
+        const slice = new Uint8Array(memory.buffer, ptr + cursor, argLen);
+        lastDecodedArgs.push(decoder.decode(slice));
+        cursor += argLen;
+      }
+      if (lastDecodedArgs[0] === "fail") {
+        responseBytes = encoder.encode("Simulated WASM error");
+        new Uint8Array(memory.buffer, resultOffset, responseBytes.byteLength).set(responseBytes);
+        return 1;
+      }
+      responseBytes = encoder.encode('{"ok":true}');
+      new Uint8Array(memory.buffer, resultOffset, responseBytes.byteLength).set(responseBytes);
+      return 0;
+    },
+    qlang_result_ptr(): number {
+      return resultOffset;
+    },
+    qlang_result_len(): number {
+      return responseBytes.byteLength;
+    },
+    qlang_version_ptr(): number {
+      return 64;
+    },
+    qlang_version_len(): number {
+      return versionBytes.byteLength;
+    },
+  };
+
+  const mocked = QlangWasmRuntime.fromInstance({
+    exports: mockExports,
+  } as unknown as WebAssembly.Instance);
+
+  assert.equal(mocked.getVersion(), "0.1.0-mock");
+  const okOut = mocked.dispatch(["eval", "--code", "let s = \"|ψ⟩\";"]);
+  assert.equal(okOut, '{"ok":true}');
+  assert.deepEqual(lastDecodedArgs, ["eval", "--code", 'let s = "|ψ⟩";']);
+  assert.equal(allocCount, 1);
+  assert.equal(deallocCount, 1);
+
+  // Error path must still deallocate input buffer via `finally` (zero memory leaks)
+  assert.throws(() => mocked.dispatch(["fail", "arg"]), /Simulated WASM error/);
+  assert.equal(allocCount, 2);
+  assert.equal(deallocCount, 2);
+
+  // Direct framing helper check
+  const framed = encodeFramedArgs(["a", "bc"]);
+  assert.equal(framed.byteLength, 4 + (4 + 1) + (4 + 2));
 });

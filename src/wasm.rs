@@ -50,6 +50,14 @@ pub fn decode_framed_args(input: &[u8]) -> Result<Vec<String>, String> {
         return Err("Truncated WASM argument frame: missing argument count".to_string());
     }
     let count = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as usize;
+    let remaining = input.len() - 4;
+    // Each argument consumes at least its 4-byte length prefix; cap preallocation against untrusted headers.
+    if count > remaining / 4 {
+        return Err(format!(
+            "Truncated WASM argument frame: declared {} arguments in {} remaining bytes",
+            count, remaining
+        ));
+    }
     let mut cursor = 4usize;
     let mut args = Vec::with_capacity(count);
     for idx in 0..count {
@@ -66,7 +74,13 @@ pub fn decode_framed_args(input: &[u8]) -> Result<Vec<String>, String> {
             input[cursor + 3],
         ]) as usize;
         cursor += 4;
-        if cursor + len > input.len() {
+        let Some(end) = cursor.checked_add(len) else {
+            return Err(format!(
+                "Invalid WASM argument frame: arg {} length overflow",
+                idx
+            ));
+        };
+        if end > input.len() {
             return Err(format!(
                 "Truncated WASM argument frame: arg {} declared {} bytes but only {} remain",
                 idx,
@@ -74,11 +88,11 @@ pub fn decode_framed_args(input: &[u8]) -> Result<Vec<String>, String> {
                 input.len() - cursor
             ));
         }
-        let slice = &input[cursor..cursor + len];
+        let slice = &input[cursor..end];
         let text = std::str::from_utf8(slice)
             .map_err(|e| format!("Invalid UTF-8 in WASM arg {}: {}", idx, e))?;
         args.push(text.to_string());
-        cursor += len;
+        cursor = end;
     }
     Ok(args)
 }

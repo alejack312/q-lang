@@ -165,8 +165,12 @@ export class DensityMatrix {
    *
    * @param visibility Mixing weight $p \in [0, 1]$ (entangled iff $p > 1/3$).
    * @return Two-qubit Werner `DensityMatrix`.
+   * @throws Error if `visibility` is not a finite number in `[0, 1]`.
    */
   public static werner(visibility: number): DensityMatrix {
+    if (!Number.isFinite(visibility) || visibility < 0 || visibility > 1) {
+      throw new Error(`DensityMatrix.werner visibility must lie in [0, 1], got ${visibility}`);
+    }
     return new DensityMatrix("werner", visibility);
   }
 
@@ -299,8 +303,12 @@ export class QuantumChannel {
    *
    * @param kind Canonical channel name understood by `qlang qit`.
    * @param param Scalar noise parameter in `[0, 1]`.
+   * @throws Error if `param` is not a finite number in `[0, 1]`.
    */
   private constructor(kind: string, param: number) {
+    if (!Number.isFinite(param) || param < 0 || param > 1) {
+      throw new Error(`QuantumChannel.${kind} parameter must lie in [0, 1], got ${param}`);
+    }
     this.kind = kind;
     this.param = param;
   }

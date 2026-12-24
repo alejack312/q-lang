@@ -98,6 +98,18 @@
 
 ## Tests
 
+For the full testing philosophy, behavioral/coverage/differential/fuzz/performance strategy, white-box regression log, and complete test-file inventory, see [TESTING.md](TESTING.md). To run every suite in one command:
+
+```powershell
+.\scripts\run-all-tests.ps1
+```
+
+### Unit, Adversarial, Fuzz, System CLI & Performance Suites
+
+- `tests/unit_components_tests.rs` (7 tests): Component unit tests (`Lexer`, `Parser`, `Graph`, `Complex`, `Matrix`, `Sampler`, `optimize_circuit`) plus a two-implementation differential oracle proving `DensityState` matches `Statevector` across all 19 unitary IR gate variants.
+- `tests/adversarial_and_fuzz_tests.rs` (6 tests): Loop (0/1/N/reversed) & `&&`/`||` condition coverage, 54+ negative semantic/lowering/cap cases, 800 seeded fuzz inputs, 80 property-based random circuits, mutation-sensitive phase thresholds, and permanent historical bug regressions.
+- `tests/cli_system_and_performance_tests.rs` (3 tests): End-to-end `qlang` CLI verification across all 7 `examples/*.ql` programs, `emit-ts --out`, negative exit codes, multi-trial scaling benchmarks (`Statevector` $n=8..14$, `DensityState` $n=2..6$), and 200× WASM C-ABI stress testing.
+
 ### Rust Integration & Physics Test Suite (`tests/compiler_and_quantum_tests.rs`)
 
 - `test_bell_pair_circuit_exact_entanglement`: Proves custom `circuit` declarations, `Qubit()`, `h`, `cx`, and `measure` produce exact $P(00) = P(11) = 0.5$ and pass differential verification.
@@ -182,7 +194,7 @@
 
 ### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
 
-- Verifies all 27 end-to-end TypeScript tests running in-process on `q_lang.wasm` (with native CLI parity verification and a static browser-compatibility check confirming zero `node:*` imports in `packages/sdk/src/`) across Quantum Walks, Grover Search, QPE, no-cloning checks, first-class `.ql` open quantum systems (`DensityMatrix`, `Channel`, `POVM`, noisy circuits), `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, `analyzeCqSecrecy()`, `StabilizerCode` QECC, `compareSqlVsHeisenberg()`, `evaluateBlochQfim()`, `runPhaseInference()`, `verifySource()`, and `initWasm()`.
+- Verifies all 29 end-to-end TypeScript tests running in-process on `q_lang.wasm` (including native CLI parity, zero-`node:*`-import browser compatibility guard, SDK boundary rejections, and mock `WebAssembly.Instance` memory-ownership verification) across Quantum Walks, Grover Search, QPE, no-cloning checks, first-class `.ql` open quantum systems (`DensityMatrix`, `Channel`, `POVM`, noisy circuits), `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, `analyzeCqSecrecy()`, `StabilizerCode` QECC, `compareSqlVsHeisenberg()`, `evaluateBlochQfim()`, `runPhaseInference()`, `verifySource()`, and `initWasm()`.
 
 ## How to Build, Run, and Test
 

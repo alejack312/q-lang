@@ -307,11 +307,13 @@ impl<'a> Lexer<'a> {
         start_col: usize,
     ) -> Result<Token, LexError> {
         self.advance(); // consume opening '"'
-        let mut content = String::new();
+        let mut raw_bytes = Vec::new();
         while let Some(b) = self.advance() {
             match b {
                 b'"' => {
                     let span = Span::new(start_pos, self.position, start_line, start_col);
+                    let content = String::from_utf8(raw_bytes)
+                        .map_err(|_| LexError::new("Invalid UTF-8 in string literal", span))?;
                     return Ok(Token::new(TokenKind::StringLiteral(content), span));
                 }
                 b'\\' => {
@@ -322,10 +324,10 @@ impl<'a> Lexer<'a> {
                         )
                     })?;
                     match escaped {
-                        b'n' => content.push('\n'),
-                        b't' => content.push('\t'),
-                        b'"' => content.push('"'),
-                        b'\\' => content.push('\\'),
+                        b'n' => raw_bytes.push(b'\n'),
+                        b't' => raw_bytes.push(b'\t'),
+                        b'"' => raw_bytes.push(b'"'),
+                        b'\\' => raw_bytes.push(b'\\'),
                         other => {
                             return Err(LexError::new(
                                 format!("Unsupported escape sequence '\\{}'", other as char),
@@ -340,7 +342,7 @@ impl<'a> Lexer<'a> {
                         Span::new(start_pos, self.position, start_line, start_col),
                     ));
                 }
-                other => content.push(other as char),
+                other => raw_bytes.push(other),
             }
         }
         Err(LexError::new(
