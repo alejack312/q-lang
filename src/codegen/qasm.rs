@@ -39,11 +39,24 @@ pub fn emit_openqasm3(circuit: &Circuit) -> String {
         out.push_str(&format!("qubit[{}] q;\n", circuit.get_num_qubits()));
     }
     for readout in circuit.get_readouts() {
-        out.push_str(&format!(
-            "bit[{}] c_{};\n",
-            readout.get_qubits().len(),
-            sanitize_qasm_ident(readout.get_name())
-        ));
+        match readout.get_kind() {
+            crate::ir::circuit::ReadoutKind::Povm { label, effects, .. } => {
+                out.push_str(&format!(
+                    "bit[{}] c_{}; // POVM '{}' ({} effects)\n",
+                    effects.len().max(1),
+                    sanitize_qasm_ident(readout.get_name()),
+                    label,
+                    effects.len()
+                ));
+            }
+            _ => {
+                out.push_str(&format!(
+                    "bit[{}] c_{};\n",
+                    readout.get_qubits().len(),
+                    sanitize_qasm_ident(readout.get_name())
+                ));
+            }
+        }
     }
     out.push('\n');
 
@@ -56,8 +69,26 @@ pub fn emit_openqasm3(circuit: &Circuit) -> String {
         out.push('\n');
         for readout in circuit.get_readouts() {
             let reg_name = sanitize_qasm_ident(readout.get_name());
-            for (bit_idx, q) in readout.get_qubits().iter().enumerate() {
-                out.push_str(&format!("c_{}[{}] = measure q[{}];\n", reg_name, bit_idx, q.get_index()));
+            match readout.get_kind() {
+                crate::ir::circuit::ReadoutKind::Povm { label, effects, .. } => {
+                    out.push_str(&format!(
+                        "pragma qlang.povm {} effects={} target=({}) into=c_{}\n",
+                        sanitize_qasm_ident(label),
+                        effects.len(),
+                        format_qubit_list(readout.get_qubits()),
+                        reg_name
+                    ));
+                }
+                _ => {
+                    for (bit_idx, q) in readout.get_qubits().iter().enumerate() {
+                        out.push_str(&format!(
+                            "c_{}[{}] = measure q[{}];\n",
+                            reg_name,
+                            bit_idx,
+                            q.get_index()
+                        ));
+                    }
+                }
             }
         }
     }
@@ -131,6 +162,29 @@ fn format_gate_qasm(gate: &Gate) -> String {
             format_qubit_list(qubits),
             dimension,
             dimension
+        ),
+        Gate::Channel {
+            label,
+            qubits,
+            dimension,
+            kraus_operators,
+        } => format!(
+            "pragma qlang.channel {} dim={} kraus={} target=({})",
+            sanitize_qasm_ident(label),
+            dimension,
+            kraus_operators.len(),
+            format_qubit_list(qubits)
+        ),
+        Gate::DensityPrep {
+            label,
+            qubits,
+            dimension,
+            ..
+        } => format!(
+            "pragma qlang.density_prep {} dim={} target=({})",
+            sanitize_qasm_ident(label),
+            dimension,
+            format_qubit_list(qubits)
         ),
     }
 }

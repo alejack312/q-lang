@@ -8,6 +8,7 @@
 //! @depends ir::circuit, simulator::statevector, std::collections::BTreeMap
 
 use crate::ir::circuit::{Circuit, Readout, ReadoutKind};
+use crate::simulator::density::{DensityState, MAX_AUTO_ENTROPY_DIM};
 use crate::simulator::statevector::Statevector;
 use std::collections::BTreeMap;
 
@@ -175,11 +176,14 @@ impl ReadoutOutcome {
         self.estimated_phase
     }
 
-    /// Formats a computational basis integer as a big-endian binary bitstring of length `num_qubits`.
+    /// Formats a readout outcome index as a bitstring or POVM outcome label (`E_k`).
     ///
-    /// @param value Basis integer index.
-    /// @return Binary string (e.g., `"0100"`).
+    /// @param value Basis or POVM outcome index.
+    /// @return Binary bitstring (e.g., `"0100"`) or POVM label (e.g., `"E_2"`).
     pub fn format_bitstring(&self, value: usize) -> String {
+        if matches!(self.kind, ReadoutKind::Povm { .. }) {
+            return format!("E_{}", value);
+        }
         let mut s = String::with_capacity(self.num_qubits);
         for bit in (0..self.num_qubits).rev() {
             s.push(if ((value >> bit) & 1) != 0 { '1' } else { '0' });
@@ -188,7 +192,7 @@ impl ReadoutOutcome {
     }
 }
 
-/// Complete simulation report for a compiled `Circuit`.
+/// Complete simulation report for a compiled `Circuit` (pure statevector or noisy density matrix).
 #[derive(Debug, Clone)]
 pub struct SimulationReport {
     num_qubits: usize,
@@ -197,6 +201,9 @@ pub struct SimulationReport {
     shots: usize,
     seed: u64,
     norm_squared: f64,
+    is_noisy: bool,
+    purity: f64,
+    von_neumann_entropy: Option<f64>,
     outcomes: Vec<ReadoutOutcome>,
 }
 
@@ -236,11 +243,32 @@ impl SimulationReport {
         self.seed
     }
 
-    /// Returns final statevector norm squared (1.0 for unitary evolution).
+    /// Returns final statevector norm squared (or density-matrix trace for noisy circuits).
     ///
-    /// @return Norm squared.
+    /// @return Norm squared / trace (1.0 for valid CPTP/unitary evolution).
     pub fn get_norm_squared(&self) -> f64 {
         self.norm_squared
+    }
+
+    /// Returns `true` if the circuit was simulated on the density-matrix open-system backend.
+    ///
+    /// @return Whether open-system density-matrix simulation was used.
+    pub fn is_noisy(&self) -> bool {
+        self.is_noisy
+    }
+
+    /// Returns final quantum state purity $\operatorname{Tr}(\rho^2) \in [1/d, 1]$ ($1.0$ for pure states).
+    ///
+    /// @return Purity scalar.
+    pub fn get_purity(&self) -> f64 {
+        self.purity
+    }
+
+    /// Returns final von Neumann entropy $S(\rho)$ in bits ($0.0$ for pure states, `None` if dim > 64).
+    ///
+    /// @return Optional entropy in bits.
+    pub fn get_von_neumann_entropy(&self) -> Option<f64> {
+        self.von_neumann_entropy
     }
 
     /// Returns immutable slice of all evaluated readout outcomes.
@@ -254,10 +282,22 @@ impl SimulationReport {
     ///
     /// @return Valid UTF-8 JSON object string.
     pub fn to_json(&self) -> String {
+        let entropy_json = match self.von_neumann_entropy {
+            Some(s) => format!("{:.10}", s),
+            None => "null".to_string(),
+        };
         let mut out = String::from("{");
         out.push_str(&format!(
-            "\"numQubits\":{},\"gateCount\":{},\"depth\":{},\"shots\":{},\"seed\":{},\"normSquared\":{:.12},\"outcomes\":[",
-            self.num_qubits, self.gate_count, self.depth, self.shots, self.seed, self.norm_squared
+            "\"numQubits\":{},\"gateCount\":{},\"depth\":{},\"shots\":{},\"seed\":{},\"normSquared\":{:.12},\"isNoisy\":{},\"purity\":{:.12},\"vonNeumannEntropy\":{},\"outcomes\":[",
+            self.num_qubits,
+            self.gate_count,
+            self.depth,
+            self.shots,
+            self.seed,
+            self.norm_squared,
+            self.is_noisy,
+            self.purity,
+            entropy_json
         ));
         for (idx, outcome) in self.outcomes.iter().enumerate() {
             if idx > 0 {
@@ -270,7 +310,7 @@ impl SimulationReport {
     }
 }
 
-/// Executes `circuit` on the statevector simulator and samples every declared `Readout`.
+/// Executes `circuit` on either the pure `Statevector` or noisy `DensityState` simulator and samples every `Readout`.
 ///
 /// @param circuit Core Quantum IR `Circuit`.
 /// @param shots Number of measurement shots per readout.
@@ -281,12 +321,48 @@ pub fn run_simulation(
     shots: usize,
     seed: u64,
 ) -> Result<SimulationReport, String> {
-    let state = Statevector::simulate(circuit)?;
     let mut sampler = Sampler::from_seed(seed);
     let mut outcomes = Vec::with_capacity(circuit.get_readouts().len());
 
+    if circuit.is_noisy() {
+        let rho = DensityState::simulate(circuit)?;
+        for readout in circuit.get_readouts() {
+            let probs = match readout.get_kind() {
+                ReadoutKind::Povm {
+                    dimension, effects, ..
+                } => rho.get_povm_probabilities(readout.get_qubits(), *dimension, effects)?,
+                _ => rho.get_marginal_probabilities(readout.get_qubits()),
+            };
+            outcomes.push(build_readout_outcome(readout, probs, shots, &mut sampler));
+        }
+        let entropy = if rho.get_dim() <= MAX_AUTO_ENTROPY_DIM {
+            Some(rho.get_von_neumann_entropy()?)
+        } else {
+            None
+        };
+        return Ok(SimulationReport {
+            num_qubits: circuit.get_num_qubits(),
+            gate_count: circuit.get_gates().len(),
+            depth: circuit.compute_depth(),
+            shots,
+            seed,
+            norm_squared: rho.get_trace(),
+            is_noisy: true,
+            purity: rho.get_purity(),
+            von_neumann_entropy: entropy,
+            outcomes,
+        });
+    }
+
+    let state = Statevector::simulate(circuit)?;
     for readout in circuit.get_readouts() {
-        outcomes.push(evaluate_readout(&state, readout, shots, &mut sampler));
+        let probs = match readout.get_kind() {
+            ReadoutKind::Povm {
+                dimension, effects, ..
+            } => state.get_povm_probabilities(readout.get_qubits(), *dimension, effects)?,
+            _ => state.get_marginal_probabilities(readout.get_qubits()),
+        };
+        outcomes.push(build_readout_outcome(readout, probs, shots, &mut sampler));
     }
 
     Ok(SimulationReport {
@@ -296,24 +372,26 @@ pub fn run_simulation(
         shots,
         seed,
         norm_squared: state.get_norm_squared(),
+        is_noisy: false,
+        purity: 1.0,
+        von_neumann_entropy: Some(0.0),
         outcomes,
     })
 }
 
-/// Evaluates exact probabilities, sampled counts, and domain metrics for one `Readout`.
+/// Evaluates sampled counts and domain metrics from exact Born-rule probabilities for one `Readout`.
 ///
-/// @param state Final simulated `Statevector`.
 /// @param readout Measurement descriptor.
+/// @param probabilities Exact Born-rule probability vector.
 /// @param shots Shot count to sample.
 /// @param sampler Seeded random sampler.
 /// @return Populated `ReadoutOutcome`.
-fn evaluate_readout(
-    state: &Statevector,
+fn build_readout_outcome(
     readout: &Readout,
+    probabilities: Vec<f64>,
     shots: usize,
     sampler: &mut Sampler,
 ) -> ReadoutOutcome {
-    let probabilities = state.get_marginal_probabilities(readout.get_qubits());
     let counts = sampler.sample_counts(&probabilities, shots);
 
     let (most_likely_state, most_likely_probability) = probabilities
@@ -374,6 +452,7 @@ fn format_outcome_json(outcome: &ReadoutOutcome) -> String {
         ReadoutKind::GraphWalk { .. } => "graph_walk",
         ReadoutKind::QuantumSearch { .. } => "quantum_search",
         ReadoutKind::PhaseEstimation { .. } => "phase_estimation",
+        ReadoutKind::Povm { .. } => "povm",
     };
 
     let probs: Vec<String> = outcome

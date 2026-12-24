@@ -8,7 +8,11 @@
 //! @depends ir::circuit, simulator::complex, std::f64::consts::FRAC_1_SQRT_2
 
 use crate::ir::circuit::{Amplitude, Circuit, Gate, QubitId};
+use crate::qit::matrix::Matrix;
 use crate::simulator::complex::Complex;
+use crate::simulator::density::{
+    build_qubit_mask, evaluate_povm_on_reduced, scatter_big_endian, DensityState,
+};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// Default safety cap on simulated qubit count (22 qubits = 64 MiB contiguous RAM).
@@ -100,6 +104,58 @@ impl Statevector {
             probs[outcome] += p;
         }
         probs
+    }
+
+    /// Evaluates generalized POVM outcome probabilities $p_i = \operatorname{Tr}(\rho_{\text{sub}} M_i)$ on `qubits`.
+    ///
+    /// Computes only the $2^k \times 2^k$ reduced density matrix of `qubits` (in big-endian tensor order)
+    /// without materializing the full $2^n \times 2^n$ density operator.
+    ///
+    /// @param qubits Ordered target subsystem qubits (`qubits[0]` = MSB).
+    /// @param dimension Expected effect dimension $2^{|\text{qubits}|}$.
+    /// @param effects Row-major POVM effect buffers.
+    /// @return Vector of outcome probabilities summing to $1.0$, or `Err(String)`.
+    pub fn get_povm_probabilities(
+        &self,
+        qubits: &[QubitId],
+        dimension: usize,
+        effects: &[Vec<Amplitude>],
+    ) -> Result<Vec<f64>, String> {
+        let sub_dim = 1usize << qubits.len();
+        if dimension != sub_dim {
+            return Err(format!(
+                "POVM dimension mismatch: {} qubits require dimension {}, got {}",
+                qubits.len(),
+                sub_dim,
+                dimension
+            ));
+        }
+        let target_mask = build_qubit_mask(qubits);
+        let dim = self.amplitudes.len();
+        let mut reduced = Matrix::zeros(sub_dim, sub_dim);
+        let mut slice = vec![Complex::ZERO; sub_dim];
+
+        for base in 0..dim {
+            if (base & target_mask) != 0 {
+                continue;
+            }
+            for s in 0..sub_dim {
+                slice[s] = self.amplitudes[scatter_big_endian(base, qubits, s)];
+            }
+            for r in 0..sub_dim {
+                if slice[r] == Complex::ZERO {
+                    continue;
+                }
+                for c in 0..sub_dim {
+                    if slice[c] == Complex::ZERO {
+                        continue;
+                    }
+                    let prev = reduced.get(r, c);
+                    reduced.set(r, c, prev + slice[r] * slice[c].conj());
+                }
+            }
+        }
+        evaluate_povm_on_reduced(&reduced, dimension, effects)
     }
 
     /// Applies a single IR `Gate` in-place to the statevector.
@@ -197,6 +253,18 @@ impl Statevector {
                 entries,
                 ..
             } => self.apply_unitary_matrix(qubits, *dimension, entries)?,
+            Gate::Channel { label, .. } => {
+                return Err(format!(
+                    "Cannot execute non-unitary channel '{}' on pure Statevector; use DensityState",
+                    label
+                ));
+            }
+            Gate::DensityPrep { label, .. } => {
+                return Err(format!(
+                    "Cannot execute density-matrix preparation '{}' on pure Statevector; use DensityState",
+                    label
+                ));
+            }
         }
         Ok(())
     }
@@ -428,6 +496,25 @@ pub fn verify_circuit_equivalence(
             "Qubit count mismatch: unoptimized has {}, optimized has {}",
             unoptimized.get_num_qubits(),
             optimized.get_num_qubits()
+        ));
+    }
+    if unoptimized.is_noisy() || optimized.is_noisy() {
+        let rho_a = DensityState::simulate(unoptimized)?;
+        let rho_b = DensityState::simulate(optimized)?;
+        let frob = rho_a.frobenius_distance(&rho_b)?;
+        if frob <= tolerance.sqrt().max(tolerance) {
+            // Compute exact Uhlmann-Jozsa fidelity for small density matrices, else 1 - frob.
+            if rho_a.get_dim() <= 64 {
+                let dm_a = rho_a.to_density_matrix()?;
+                let dm_b = rho_b.to_density_matrix()?;
+                let fid = dm_a.fidelity(&dm_b)?;
+                return Ok(fid.clamp(0.0, 1.0));
+            }
+            return Ok((1.0 - frob).clamp(0.0, 1.0));
+        }
+        return Err(format!(
+            "Noisy circuit equivalence failed: Frobenius distance = {:.12e} (tolerance = {:e})",
+            frob, tolerance
         ));
     }
     let state_a = Statevector::simulate(unoptimized)?;

@@ -68,6 +68,27 @@ impl TypeChecker {
                 ownership: OwnershipState::Available,
             },
         );
+        root_scope.insert(
+            "DensityMatrix".to_string(),
+            Binding {
+                value_type: Type::DensityMatrixNamespace,
+                ownership: OwnershipState::Available,
+            },
+        );
+        root_scope.insert(
+            "Channel".to_string(),
+            Binding {
+                value_type: Type::ChannelNamespace,
+                ownership: OwnershipState::Available,
+            },
+        );
+        root_scope.insert(
+            "POVM".to_string(),
+            Binding {
+                value_type: Type::PovmNamespace,
+                ownership: OwnershipState::Available,
+            },
+        );
         Self {
             scopes: vec![root_scope],
             circuits: HashMap::new(),
@@ -416,8 +437,8 @@ impl TypeChecker {
         if elements.is_empty() {
             return Type::Array(Box::new(Type::Int));
         }
-        let first_ty = self.check_expr(&elements[0]);
-        if first_ty.is_quantum_resource() {
+        let mut elem_type = self.check_expr(&elements[0]);
+        if elem_type.is_quantum_resource() {
             self.push_error(
                 SemanticErrorKind::NoCloningViolation,
                 "Arrays cannot store raw Qubit values directly; use QRegister(n) instead",
@@ -425,19 +446,21 @@ impl TypeChecker {
             );
         }
         for elem in &elements[1..] {
-            let elem_ty = self.check_expr(elem);
-            if !elem_ty.is_compatible_with(&first_ty) && !first_ty.is_compatible_with(&elem_ty) {
+            let next_ty = self.check_expr(elem);
+            if let Some(widened) = elem_type.widen_with(&next_ty) {
+                elem_type = widened;
+            } else {
                 self.push_error(
                     SemanticErrorKind::TypeMismatch,
                     format!(
                         "Inconsistent array element type: expected {}, found {}",
-                        first_ty, elem_ty
+                        elem_type, next_ty
                     ),
                     elem.get_span(),
                 );
             }
         }
-        Type::Array(Box::new(first_ty))
+        Type::Array(Box::new(elem_type))
     }
 
     /// Type-checks unary `-` and `!` expressions.
@@ -603,6 +626,67 @@ impl TypeChecker {
                 }
                 Type::Measurement
             }
+            "applyChannel" => {
+                if arguments.len() < 2 {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        "applyChannel(channel, target...) requires a Channel and at least one Qubit or QRegister",
+                        span,
+                    );
+                    for arg in arguments {
+                        self.check_expr(arg.get_value());
+                    }
+                    return Type::Void;
+                }
+                let ch_ty = self.check_expr(arguments[0].get_value());
+                if ch_ty != Type::Channel {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!("First argument to applyChannel expects Channel, found {}", ch_ty),
+                        arguments[0].get_span(),
+                    );
+                }
+                self.check_channel_target_args("applyChannel", &arguments[1..], span);
+                Type::Void
+            }
+            "measurePovm" => {
+                if arguments.len() != 2 {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        "measurePovm(target, povm) expects 2 arguments",
+                        span,
+                    );
+                    for arg in arguments {
+                        self.check_expr(arg.get_value());
+                    }
+                    return Type::Measurement;
+                }
+                let target_ty = self.check_expr(arguments[0].get_value());
+                if !target_ty.is_quantum_resource() {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!(
+                            "measurePovm first argument expects Qubit or QRegister, found {}",
+                            target_ty
+                        ),
+                        arguments[0].get_span(),
+                    );
+                } else if let Expr::Identifier { name, .. } = arguments[0].get_value() {
+                    self.mark_consumed(name, ConsumptionReason::Measured, arguments[0].get_span());
+                }
+                let povm_ty = self.check_expr(arguments[1].get_value());
+                if povm_ty != Type::Povm {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!(
+                            "measurePovm second argument expects POVM, found {}",
+                            povm_ty
+                        ),
+                        arguments[1].get_span(),
+                    );
+                }
+                Type::Measurement
+            }
             _ => self.check_user_circuit_call(callee, arguments, span),
         }
     }
@@ -697,6 +781,15 @@ impl TypeChecker {
         match receiver_ty {
             Type::GraphNamespace => self.check_graph_static_method(method, arguments, span),
             Type::Graph => self.check_graph_instance_method(method, arguments, span),
+            Type::DensityMatrixNamespace => {
+                self.check_density_matrix_static_method(method, arguments, span)
+            }
+            Type::DensityMatrix => self.check_density_matrix_instance_method(method, arguments, span),
+            Type::ChannelNamespace => self.check_channel_static_method(method, arguments, span),
+            Type::Channel => self.check_channel_instance_method(method, arguments, span),
+            Type::PovmNamespace => self.check_povm_static_method(method, arguments, span),
+            Type::Povm => self.check_povm_instance_method(method, arguments, span),
+            Type::Qubit => self.check_qubit_method(receiver, method, arguments, span),
             Type::Array(_) => self.check_array_method(method, arguments, span),
             Type::QRegister => self.check_register_method(receiver, method, arguments, span),
             other => {
@@ -986,10 +1079,592 @@ impl TypeChecker {
                 }
                 Type::Measurement
             }
+            "apply" => {
+                self.expect_positional_types("QRegister.apply", arguments, &[Type::Channel], span);
+                Type::Void
+            }
+            "applyChannel" => {
+                self.expect_positional_types(
+                    "QRegister.applyChannel",
+                    arguments,
+                    &[Type::Channel, Type::Int],
+                    span,
+                );
+                Type::Void
+            }
+            "applyChannelAll" => {
+                self.expect_positional_types(
+                    "QRegister.applyChannelAll",
+                    arguments,
+                    &[Type::Channel],
+                    span,
+                );
+                Type::Void
+            }
+            "measurePovm" => {
+                self.expect_positional_types(
+                    "QRegister.measurePovm",
+                    arguments,
+                    &[Type::Povm],
+                    span,
+                );
+                if let Expr::Identifier { name, .. } = receiver {
+                    self.mark_consumed(name, ConsumptionReason::Measured, span);
+                }
+                Type::Measurement
+            }
             _ => {
                 self.push_error(
                     SemanticErrorKind::UnknownMethod,
                     format!("QRegister has no method '{}'", method),
+                    span,
+                );
+                Type::Void
+            }
+        }
+    }
+
+    /// Type-checks dot-operator methods on a physical `Qubit` (`apply`, `measure`, `measurePovm`).
+    ///
+    /// @param receiver Qubit receiver expression (consumed on `measure` / `measurePovm`).
+    /// @param method Method identifier.
+    /// @param arguments Method arguments.
+    /// @param span Source span.
+    /// @return Result semantic type.
+    fn check_qubit_method(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        match method {
+            "apply" => {
+                self.expect_positional_types("Qubit.apply", arguments, &[Type::Channel], span);
+                Type::Void
+            }
+            "measure" => {
+                if !arguments.is_empty() {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        "Qubit.measure() takes 0 arguments",
+                        span,
+                    );
+                }
+                if let Expr::Identifier { name, .. } = receiver {
+                    self.mark_consumed(name, ConsumptionReason::Measured, span);
+                }
+                Type::Measurement
+            }
+            "measurePovm" => {
+                self.expect_positional_types("Qubit.measurePovm", arguments, &[Type::Povm], span);
+                if let Expr::Identifier { name, .. } = receiver {
+                    self.mark_consumed(name, ConsumptionReason::Measured, span);
+                }
+                Type::Measurement
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("Qubit has no method '{}'", method),
+                    span,
+                );
+                Type::Void
+            }
+        }
+    }
+
+    /// Type-checks static `DensityMatrix.*` factories.
+    ///
+    /// @param method Static factory name.
+    /// @param arguments Factory arguments.
+    /// @param span Source span.
+    /// @return `Type::DensityMatrix`.
+    fn check_density_matrix_static_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        let float_mat = Type::Array(Box::new(Type::Array(Box::new(Type::Float))));
+        match method {
+            "basis" => {
+                self.expect_positional_types(
+                    "DensityMatrix.basis",
+                    arguments,
+                    &[Type::Int, Type::Int],
+                    span,
+                );
+            }
+            "plus" | "minus" | "bellPhiPlus" | "bellPsiMinus" => {
+                self.expect_positional_types(
+                    &format!("DensityMatrix.{}", method),
+                    arguments,
+                    &[],
+                    span,
+                );
+            }
+            "maximallyMixed" => {
+                self.expect_positional_types(
+                    "DensityMatrix.maximallyMixed",
+                    arguments,
+                    &[Type::Int],
+                    span,
+                );
+            }
+            "werner" => {
+                self.expect_positional_types(
+                    "DensityMatrix.werner",
+                    arguments,
+                    &[Type::Float],
+                    span,
+                );
+            }
+            "mix" => {
+                self.expect_positional_types(
+                    "DensityMatrix.mix",
+                    arguments,
+                    &[
+                        Type::Array(Box::new(Type::Float)),
+                        Type::Array(Box::new(Type::DensityMatrix)),
+                    ],
+                    span,
+                );
+            }
+            "fromKet" => {
+                self.expect_positional_types(
+                    "DensityMatrix.fromKet",
+                    arguments,
+                    &[Type::Array(Box::new(Type::Float))],
+                    span,
+                );
+            }
+            "fromMatrix" => {
+                self.expect_positional_types(
+                    "DensityMatrix.fromMatrix",
+                    arguments,
+                    &[float_mat],
+                    span,
+                );
+            }
+            "fromComplexMatrix" => {
+                self.expect_positional_types(
+                    "DensityMatrix.fromComplexMatrix",
+                    arguments,
+                    &[float_mat.clone(), float_mat],
+                    span,
+                );
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("DensityMatrix has no static constructor '{}'", method),
+                    span,
+                );
+            }
+        }
+        Type::DensityMatrix
+    }
+
+    /// Type-checks instance methods on `DensityMatrix`.
+    ///
+    /// @param method Instance method name.
+    /// @param arguments Method arguments.
+    /// @param span Source span.
+    /// @return Result semantic type.
+    fn check_density_matrix_instance_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        match method {
+            "apply" => {
+                self.expect_positional_types(
+                    "DensityMatrix.apply",
+                    arguments,
+                    &[Type::Channel],
+                    span,
+                );
+                Type::DensityMatrix
+            }
+            "tensor" => {
+                self.expect_positional_types(
+                    "DensityMatrix.tensor",
+                    arguments,
+                    &[Type::DensityMatrix],
+                    span,
+                );
+                Type::DensityMatrix
+            }
+            "partialTraceA" | "partialTraceB" => {
+                self.expect_positional_types(
+                    &format!("DensityMatrix.{}", method),
+                    arguments,
+                    &[Type::Int, Type::Int],
+                    span,
+                );
+                Type::DensityMatrix
+            }
+            "purify" => {
+                self.expect_positional_types("DensityMatrix.purify", arguments, &[], span);
+                Type::DensityMatrix
+            }
+            "purity" | "entropy" | "concurrence" | "chshWinProbability" => {
+                self.expect_positional_types(
+                    &format!("DensityMatrix.{}", method),
+                    arguments,
+                    &[],
+                    span,
+                );
+                Type::Float
+            }
+            "traceDistance" | "fidelity" => {
+                self.expect_positional_types(
+                    &format!("DensityMatrix.{}", method),
+                    arguments,
+                    &[Type::DensityMatrix],
+                    span,
+                );
+                Type::Float
+            }
+            "isPpt" => {
+                self.expect_positional_types(
+                    "DensityMatrix.isPpt",
+                    arguments,
+                    &[Type::Int, Type::Int],
+                    span,
+                );
+                Type::Bool
+            }
+            "negativity" | "mutualInformation" | "coherentInformation" => {
+                self.expect_positional_types(
+                    &format!("DensityMatrix.{}", method),
+                    arguments,
+                    &[Type::Int, Type::Int],
+                    span,
+                );
+                Type::Float
+            }
+            "dim" => {
+                self.expect_positional_types("DensityMatrix.dim", arguments, &[], span);
+                Type::Int
+            }
+            "toQubit" => {
+                self.expect_positional_types("DensityMatrix.toQubit", arguments, &[], span);
+                Type::Qubit
+            }
+            "toRegister" => {
+                self.expect_positional_types("DensityMatrix.toRegister", arguments, &[], span);
+                Type::QRegister
+            }
+            "measure" => {
+                self.expect_positional_types("DensityMatrix.measure", arguments, &[], span);
+                Type::Measurement
+            }
+            "measurePovm" => {
+                self.expect_positional_types(
+                    "DensityMatrix.measurePovm",
+                    arguments,
+                    &[Type::Povm],
+                    span,
+                );
+                Type::Measurement
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("DensityMatrix has no method '{}'", method),
+                    span,
+                );
+                Type::Void
+            }
+        }
+    }
+
+    /// Type-checks static `Channel.*` factories.
+    ///
+    /// @param method Static factory name.
+    /// @param arguments Factory arguments.
+    /// @param span Source span.
+    /// @return `Type::Channel`.
+    fn check_channel_static_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        let float_mat = Type::Array(Box::new(Type::Array(Box::new(Type::Float))));
+        let kraus_list = Type::Array(Box::new(float_mat.clone()));
+        match method {
+            "depolarizing" | "amplitudeDamping" | "phaseDamping" | "bitFlip" | "phaseFlip" => {
+                self.expect_positional_types(
+                    &format!("Channel.{}", method),
+                    arguments,
+                    &[Type::Float],
+                    span,
+                );
+            }
+            "completelyDephasing" => {
+                self.expect_positional_types(
+                    "Channel.completelyDephasing",
+                    arguments,
+                    &[Type::Int],
+                    span,
+                );
+            }
+            "unitary" => {
+                self.expect_positional_types("Channel.unitary", arguments, &[float_mat], span);
+            }
+            "fromKraus" => {
+                self.expect_positional_types(
+                    "Channel.fromKraus",
+                    arguments,
+                    &[kraus_list],
+                    span,
+                );
+            }
+            "fromComplexKraus" => {
+                self.expect_positional_types(
+                    "Channel.fromComplexKraus",
+                    arguments,
+                    &[kraus_list.clone(), kraus_list],
+                    span,
+                );
+            }
+            "fromChoi" => {
+                self.expect_positional_types(
+                    "Channel.fromChoi",
+                    arguments,
+                    &[float_mat, Type::Int, Type::Int],
+                    span,
+                );
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("Channel has no static constructor '{}'", method),
+                    span,
+                );
+            }
+        }
+        Type::Channel
+    }
+
+    /// Type-checks instance methods on `Channel`.
+    ///
+    /// @param method Instance method name.
+    /// @param arguments Method arguments.
+    /// @param span Source span.
+    /// @return Result semantic type.
+    fn check_channel_instance_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        match method {
+            "apply" => {
+                self.check_channel_target_args("Channel.apply", arguments, span);
+                Type::Void
+            }
+            "evolve" | "stinespringEvolve" | "complementary" => {
+                self.expect_positional_types(
+                    &format!("Channel.{}", method),
+                    arguments,
+                    &[Type::DensityMatrix],
+                    span,
+                );
+                Type::DensityMatrix
+            }
+            "compose" | "tensor" => {
+                self.expect_positional_types(
+                    &format!("Channel.{}", method),
+                    arguments,
+                    &[Type::Channel],
+                    span,
+                );
+                Type::Channel
+            }
+            "isCptp"
+            | "isCompletelyPositive"
+            | "isTracePreserving"
+            | "isEntanglementBreaking" => {
+                self.expect_positional_types(
+                    &format!("Channel.{}", method),
+                    arguments,
+                    &[],
+                    span,
+                );
+                Type::Bool
+            }
+            "krausRank" | "envDim" | "inputDim" | "outputDim" => {
+                self.expect_positional_types(
+                    &format!("Channel.{}", method),
+                    arguments,
+                    &[],
+                    span,
+                );
+                Type::Int
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("Channel has no method '{}'", method),
+                    span,
+                );
+                Type::Void
+            }
+        }
+    }
+
+    /// Validates target qubit/register arguments for `Channel.apply(...)` and `applyChannel(...)`,
+    /// rejecting duplicate quantum operands to enforce no-cloning.
+    ///
+    /// @param op_name Display name of the channel application operation.
+    /// @param targets Target argument slice (either one `QRegister` or one or more `Qubit`s).
+    /// @param span Source span.
+    fn check_channel_target_args(
+        &mut self,
+        op_name: &str,
+        targets: &[CallArgument],
+        span: Span,
+    ) {
+        if targets.is_empty() {
+            self.push_error(
+                SemanticErrorKind::InvalidArguments,
+                format!("'{}' requires at least one Qubit or QRegister target", op_name),
+                span,
+            );
+            return;
+        }
+        self.reject_duplicate_quantum_operands(op_name, targets, span);
+        for arg in targets {
+            let ty = self.check_expr(arg.get_value());
+            if !ty.is_quantum_resource() {
+                self.push_error(
+                    SemanticErrorKind::TypeMismatch,
+                    format!("'{}' expects Qubit or QRegister targets, found {}", op_name, ty),
+                    arg.get_span(),
+                );
+            }
+        }
+    }
+
+    /// Type-checks static `POVM.*` factories.
+    ///
+    /// @param method Static factory name.
+    /// @param arguments Factory arguments.
+    /// @param span Source span.
+    /// @return `Type::Povm`.
+    fn check_povm_static_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        let effect_list = Type::Array(Box::new(Type::Array(Box::new(Type::Array(Box::new(
+            Type::Float,
+        ))))));
+        match method {
+            "usdZeroVsPlus" | "pauliX" | "pauliY" | "pauliZ" => {
+                self.expect_positional_types(&format!("POVM.{}", method), arguments, &[], span);
+            }
+            "computational" => {
+                self.expect_positional_types("POVM.computational", arguments, &[Type::Int], span);
+            }
+            "fromEffects" => {
+                self.expect_positional_types("POVM.fromEffects", arguments, &[effect_list], span);
+            }
+            "fromComplexEffects" => {
+                self.expect_positional_types(
+                    "POVM.fromComplexEffects",
+                    arguments,
+                    &[effect_list.clone(), effect_list],
+                    span,
+                );
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("POVM has no static constructor '{}'", method),
+                    span,
+                );
+            }
+        }
+        Type::Povm
+    }
+
+    /// Type-checks instance methods on `POVM`.
+    ///
+    /// @param method Instance method name.
+    /// @param arguments Method arguments.
+    /// @param span Source span.
+    /// @return Result semantic type.
+    fn check_povm_instance_method(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Type {
+        match method {
+            "probabilities" => {
+                self.expect_positional_types(
+                    "POVM.probabilities",
+                    arguments,
+                    &[Type::DensityMatrix],
+                    span,
+                );
+                Type::Array(Box::new(Type::Float))
+            }
+            "postState" => {
+                self.expect_positional_types(
+                    "POVM.postState",
+                    arguments,
+                    &[Type::DensityMatrix, Type::Int],
+                    span,
+                );
+                Type::DensityMatrix
+            }
+            "asChannel" => {
+                self.expect_positional_types("POVM.asChannel", arguments, &[], span);
+                Type::Channel
+            }
+            "measure" => {
+                if arguments.len() != 1 {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        "POVM.measure(target) expects 1 Qubit or QRegister argument",
+                        span,
+                    );
+                    for arg in arguments {
+                        self.check_expr(arg.get_value());
+                    }
+                    return Type::Measurement;
+                }
+                let ty = self.check_expr(arguments[0].get_value());
+                if !ty.is_quantum_resource() {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        format!(
+                            "POVM.measure expects Qubit or QRegister, found {}",
+                            ty
+                        ),
+                        arguments[0].get_span(),
+                    );
+                } else if let Expr::Identifier { name, .. } = arguments[0].get_value() {
+                    self.mark_consumed(name, ConsumptionReason::Measured, arguments[0].get_span());
+                }
+                Type::Measurement
+            }
+            "numEffects" | "dim" => {
+                self.expect_positional_types(&format!("POVM.{}", method), arguments, &[], span);
+                Type::Int
+            }
+            _ => {
+                self.push_error(
+                    SemanticErrorKind::UnknownMethod,
+                    format!("POVM has no method '{}'", method),
                     span,
                 );
                 Type::Void

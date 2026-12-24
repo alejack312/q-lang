@@ -16,8 +16,10 @@ import {
   bb84KeyRates,
   checkSource,
   compareSqlVsHeisenberg,
+  compileToOpenQasm,
   DensityMatrix,
   evaluateBlochQfim,
+  executeSource,
   Graph,
   MbqcPattern,
   QuantumChannel,
@@ -358,4 +360,56 @@ test("evaluateBlochQfim and runPhaseInference match multi-parameter QFIM and Hei
   assert.ok(Math.abs(inf.quantumFisherInfo - 16) < 1e-8);
   assert.ok(Math.abs(inf.mleEstimate - 0.3) < 0.03);
   assert.ok(Math.abs(inf.bayesianMean - 0.3) < 0.03);
+});
+
+test("first-class .ql open quantum systems syntax runs noisy circuits, POVMs, and static checks", () => {
+  const source = [
+    "let depol: Channel = Channel.depolarizing(0.15);",
+    "let damp: Channel = Channel.amplitudeDamping(0.2);",
+    "let usd: POVM = POVM.usdZeroVsPlus();",
+    "let bell: DensityMatrix = DensityMatrix.bellPhiPlus();",
+    "let noisy: DensityMatrix = bell.apply(depol.tensor(damp));",
+    "let q0: Qubit = Qubit();",
+    "let q1: Qubit = Qubit();",
+    "h(q0);",
+    "cx(q0, q1);",
+    "if (!noisy.isPpt(2, 2)) {",
+    "  depol.apply(q0);",
+    "  damp.apply(q1);",
+    "}",
+    "let bell_out: Measurement = measure(q0, q1);",
+    "let probe: Qubit = Qubit();",
+    "h(probe);",
+    "let usd_out: Measurement = probe.measurePovm(usd);",
+  ].join("\n");
+
+  const sim = executeSource(source, { shots: 512, seed: 42 });
+  assert.equal(sim.isNoisy, true);
+  assert.ok(Math.abs(sim.normSquared - 1.0) < 1e-8);
+  assert.ok(sim.purity < 1.0 && sim.purity > 0.5);
+  assert.ok(sim.vonNeumannEntropy !== null && sim.vonNeumannEntropy > 0.1);
+  assert.equal(sim.outcomes.length, 2);
+  assert.equal(sim.outcomes[1].kind, "povm");
+  assert.equal(sim.outcomes[1].probabilities.length, 3);
+  assert.ok(Math.abs(sim.outcomes[1].probabilities[0]) < 1e-6);
+  assert.ok(Math.abs(sim.outcomes[1].probabilities[2] - Math.SQRT1_2) < 1e-6);
+
+  const qasm = compileToOpenQasm(source);
+  assert.ok(qasm.includes("pragma qlang.channel"));
+  assert.ok(qasm.includes("pragma qlang.povm"));
+
+  assert.throws(
+    () =>
+      checkSource(
+        "let usd: POVM = POVM.usdZeroVsPlus(); let q: Qubit = Qubit(); let m = q.measurePovm(usd); h(q);",
+      ),
+    /UseAfterMeasure/,
+  );
+  assert.throws(
+    () =>
+      checkSource(
+        "let ch: Channel = Channel.depolarizing(0.1).tensor(Channel.bitFlip(0.1)); let q: Qubit = Qubit(); ch.apply(q, q);",
+      ),
+    /NoCloningViolation/,
+  );
 });

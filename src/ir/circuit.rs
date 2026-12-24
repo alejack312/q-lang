@@ -132,6 +132,20 @@ pub enum Gate {
         dimension: usize,
         entries: Vec<Amplitude>,
     },
+    /// Non-unitary CPTP quantum channel $\Lambda(\rho) = \sum_m K_m \rho K_m^\dagger$ acting on `qubits`.
+    Channel {
+        label: String,
+        qubits: Vec<QubitId>,
+        dimension: usize,
+        kraus_operators: Vec<Vec<Amplitude>>,
+    },
+    /// Mixed or pure density-matrix state preparation on `qubits` (row-major $2^k \times 2^k$ matrix).
+    DensityPrep {
+        label: String,
+        qubits: Vec<QubitId>,
+        dimension: usize,
+        entries: Vec<Amplitude>,
+    },
 }
 
 impl Gate {
@@ -163,7 +177,10 @@ impl Gate {
                 control_b,
                 target,
             } => vec![*control_a, *control_b, *target],
-            Gate::StatePrep { qubits, .. } | Gate::UnitaryMatrix { qubits, .. } => qubits.clone(),
+            Gate::StatePrep { qubits, .. }
+            | Gate::UnitaryMatrix { qubits, .. }
+            | Gate::Channel { qubits, .. }
+            | Gate::DensityPrep { qubits, .. } => qubits.clone(),
         }
     }
 }
@@ -189,6 +206,12 @@ pub enum ReadoutKind {
     PhaseEstimation {
         precision_qubits: usize,
         expected_phase: f64,
+    },
+    /// Generalized POVM measurement $\{M_i \ge 0, \sum_i M_i = I\}$ on `qubits`.
+    Povm {
+        label: String,
+        dimension: usize,
+        effects: Vec<Vec<Amplitude>>,
     },
 }
 
@@ -338,6 +361,16 @@ impl Circuit {
     /// @return Slice of `Readout`.
     pub fn get_readouts(&self) -> &[Readout] {
         &self.readouts
+    }
+
+    /// Returns `true` if this circuit contains any open-system (non-unitary) instruction
+    /// such as a Kraus `Channel` or mixed-state `DensityPrep`.
+    ///
+    /// @return `true` when density-matrix simulation is required, `false` for pure unitary circuits.
+    pub fn is_noisy(&self) -> bool {
+        self.gates
+            .iter()
+            .any(|g| matches!(g, Gate::Channel { .. } | Gate::DensityPrep { .. }))
     }
 
     /// Computes the circuit depth (longest dependency chain over qubits).

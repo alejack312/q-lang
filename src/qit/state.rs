@@ -112,6 +112,28 @@ impl DensityMatrix {
         Ok(Self { matrix: mat })
     }
 
+    /// Constructs the 1-qubit $|+\rangle = \frac{1}{\sqrt{2}}(|0\rangle + |1\rangle)$ density matrix.
+    ///
+    /// @return Pure single-qubit $|+\rangle\langle +|$ `DensityMatrix`.
+    pub fn plus() -> Self {
+        let ket = [
+            Complex::new(FRAC_1_SQRT_2, 0.0),
+            Complex::new(FRAC_1_SQRT_2, 0.0),
+        ];
+        Self::from_ket(&ket).expect("|+> is normalized")
+    }
+
+    /// Constructs the 1-qubit $|-\rangle = \frac{1}{\sqrt{2}}(|0\rangle - |1\rangle)$ density matrix.
+    ///
+    /// @return Pure single-qubit $|-\rangle\langle -|$ `DensityMatrix`.
+    pub fn minus() -> Self {
+        let ket = [
+            Complex::new(FRAC_1_SQRT_2, 0.0),
+            Complex::new(-FRAC_1_SQRT_2, 0.0),
+        ];
+        Self::from_ket(&ket).expect("|-> is normalized")
+    }
+
     /// Constructs the 2-qubit Bell state $|\Phi^+\rangle = \frac{1}{\sqrt{2}}(|00\rangle + |11\rangle)$.
     ///
     /// @return Maximally entangled 2-qubit `DensityMatrix`.

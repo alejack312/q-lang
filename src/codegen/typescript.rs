@@ -25,7 +25,7 @@ pub fn emit_typescript_bindings(circuit: &Circuit, source_ql: &str) -> String {
             ReadoutKind::GraphWalk { .. } => "WalkOutcome",
             ReadoutKind::QuantumSearch { .. } => "SearchOutcome",
             ReadoutKind::PhaseEstimation { .. } => "PhaseOutcome",
-            ReadoutKind::Bitstring => "MeasurementOutcome",
+            ReadoutKind::Bitstring | ReadoutKind::Povm { .. } => "MeasurementOutcome",
         };
         readout_fields.push_str(&format!("  readonly {}: {};\n", readout.get_name(), ts_type));
     }

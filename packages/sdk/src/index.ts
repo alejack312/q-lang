@@ -77,7 +77,7 @@ export interface PhaseEstimationOptions extends RunOptions {
  */
 export interface ReadoutResult {
   readonly name: string;
-  readonly kind: "bitstring" | "graph_walk" | "quantum_search" | "phase_estimation";
+  readonly kind: "bitstring" | "graph_walk" | "quantum_search" | "phase_estimation" | "povm";
   readonly numQubits: number;
   readonly mostLikelyState: number;
   readonly mostLikelyBitstring: string;
@@ -98,6 +98,9 @@ export interface SimulationOutput {
   readonly shots: number;
   readonly seed: number;
   readonly normSquared: number;
+  readonly isNoisy: boolean;
+  readonly purity: number;
+  readonly vonNeumannEntropy: number | null;
   readonly outcomes: readonly ReadoutResult[];
 }
 

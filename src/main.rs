@@ -324,15 +324,22 @@ fn print_human_report(
 ) {
     println!("=== q-lang run: {} ===", name);
     println!(
-        "Qubits: {} | Gates: {} -> {} | Depth: {} -> {} | Shots: {} | Norm^2: {:.9}",
+        "Qubits: {} | Gates: {} -> {} | Depth: {} -> {} | Shots: {} | Trace/Norm^2: {:.9} | Mode: {} | Purity: {:.6}",
         report.get_num_qubits(),
         opt.get_gates_before(),
         opt.get_gates_after(),
         opt.get_depth_before(),
         opt.get_depth_after(),
         report.get_shots(),
-        report.get_norm_squared()
+        report.get_norm_squared(),
+        if report.is_noisy() { "density-matrix" } else { "statevector" },
+        report.get_purity()
     );
+    if let Some(entropy) = report.get_von_neumann_entropy() {
+        if report.is_noisy() {
+            println!("von Neumann entropy: {:.6} bits", entropy);
+        }
+    }
     for outcome in report.get_outcomes() {
         println!("\nReadout '{}':", outcome.get_name());
         match outcome.get_kind() {
@@ -373,6 +380,9 @@ fn print_human_report(
                 if let Some(est) = outcome.get_estimated_phase() {
                     println!("  Estimated phase: {:.6}", est);
                 }
+            }
+            ReadoutKind::Povm { label, effects, .. } => {
+                println!("  POVM: '{}' ({} effects)", label, effects.len());
             }
             ReadoutKind::Bitstring => {}
         }

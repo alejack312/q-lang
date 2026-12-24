@@ -13,14 +13,18 @@ use crate::desugar::algorithms::{
     emit_inverse_qft, emit_qft, synthesize_continuous_quantum_walk,
     synthesize_discrete_quantum_walk, synthesize_grover_search, synthesize_qpe,
 };
-use crate::ir::circuit::{Circuit, Gate, QubitId, Readout, ReadoutKind};
+use crate::ir::circuit::{Amplitude, Circuit, Gate, QubitId, Readout, ReadoutKind};
 use crate::ir::graph::Graph;
 use crate::mbqc::graph_state::emit_graph_state_into;
+use crate::qit::channel::{Povm, QuantumChannel};
+use crate::qit::matrix::Matrix;
+use crate::qit::state::DensityMatrix;
+use crate::simulator::complex::Complex;
 use crate::syntax::ast::{
     BinaryOp, CallArgument, CircuitDecl, Expr, Program, Statement, UnaryOp,
 };
 use crate::syntax::span::Span;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::fmt;
 
@@ -81,6 +85,18 @@ enum CompileValue {
     Array(Vec<CompileValue>),
     Graph(Graph),
     GraphNamespace,
+    DensityMatrix(DensityMatrix),
+    DensityMatrixNamespace,
+    Channel {
+        label: String,
+        channel: QuantumChannel,
+    },
+    ChannelNamespace,
+    Povm {
+        label: String,
+        povm: Povm,
+    },
+    PovmNamespace,
     Qubit(QubitId),
     QRegister(Vec<QubitId>),
     ReadoutRef(String),
@@ -104,6 +120,12 @@ impl Lowerer {
         let mut root = HashMap::new();
         root.insert("pi".to_string(), CompileValue::Float(PI));
         root.insert("Graph".to_string(), CompileValue::GraphNamespace);
+        root.insert(
+            "DensityMatrix".to_string(),
+            CompileValue::DensityMatrixNamespace,
+        );
+        root.insert("Channel".to_string(), CompileValue::ChannelNamespace);
+        root.insert("POVM".to_string(), CompileValue::PovmNamespace);
         Self {
             circuit: Circuit::new(program_name),
             scopes: vec![root],
@@ -466,6 +488,17 @@ impl Lowerer {
                     .push_readout(Readout::new(name.clone(), qubits, ReadoutKind::Bitstring));
                 Ok(CompileValue::ReadoutRef(name))
             }
+            "applyChannel" => {
+                let (label, channel) = self.expect_channel(arguments[0].get_value(), span)?;
+                let qubits = self.collect_target_qubits(&arguments[1..], span)?;
+                self.emit_channel_on_qubits(&label, &channel, &qubits, span)?;
+                Ok(CompileValue::Void)
+            }
+            "measurePovm" => {
+                let qubits = self.collect_target_qubits(&arguments[0..1], span)?;
+                let (label, povm) = self.expect_povm(arguments[1].get_value(), span)?;
+                self.emit_povm_readout(&label, &povm, qubits, binding_hint, span)
+            }
             _ => self.inline_user_circuit(callee, arguments, binding_hint, span),
         }
     }
@@ -552,6 +585,25 @@ impl Lowerer {
             CompileValue::GraphNamespace => self.lower_graph_constructor(method, arguments, span),
             CompileValue::Graph(graph) => {
                 self.lower_graph_method(&graph, method, arguments, binding_hint, span)
+            }
+            CompileValue::DensityMatrixNamespace => {
+                self.lower_density_matrix_constructor(method, arguments, span)
+            }
+            CompileValue::DensityMatrix(rho) => {
+                self.lower_density_matrix_method(&rho, method, arguments, binding_hint, span)
+            }
+            CompileValue::ChannelNamespace => {
+                self.lower_channel_constructor(method, arguments, span)
+            }
+            CompileValue::Channel { label, channel } => {
+                self.lower_channel_method(&label, &channel, method, arguments, span)
+            }
+            CompileValue::PovmNamespace => self.lower_povm_constructor(method, arguments, span),
+            CompileValue::Povm { label, povm } => {
+                self.lower_povm_method(&label, &povm, method, arguments, binding_hint, span)
+            }
+            CompileValue::Qubit(qubit) => {
+                self.lower_qubit_method(qubit, method, arguments, binding_hint, span)
             }
             CompileValue::Array(items) => {
                 self.lower_array_method(&items, method, arguments, binding_hint, span)
@@ -835,11 +887,1094 @@ impl Lowerer {
                 ));
                 Ok(CompileValue::ReadoutRef(name))
             }
+            "apply" => {
+                let (label, channel) = self.expect_channel(arguments[0].get_value(), span)?;
+                self.emit_channel_on_qubits(&label, &channel, reg, span)?;
+                Ok(CompileValue::Void)
+            }
+            "applyChannel" => {
+                let (label, channel) = self.expect_channel(arguments[0].get_value(), span)?;
+                let idx = self.expect_register_index(arguments[1].get_value(), reg.len(), span)?;
+                self.emit_channel_on_qubits(&label, &channel, &[reg[idx]], span)?;
+                Ok(CompileValue::Void)
+            }
+            "applyChannelAll" => {
+                let (label, channel) = self.expect_channel(arguments[0].get_value(), span)?;
+                for &q in reg {
+                    self.emit_channel_on_qubits(&label, &channel, &[q], span)?;
+                }
+                Ok(CompileValue::Void)
+            }
+            "measurePovm" => {
+                let (label, povm) = self.expect_povm(arguments[0].get_value(), span)?;
+                self.emit_povm_readout(&label, &povm, reg.to_vec(), binding_hint, span)
+            }
             _ => Err(LowerError::new(
                 format!("Unknown QRegister method '{}'", method),
                 span,
             )),
         }
+    }
+
+    /// Lowers dot-operator methods on a single physical `Qubit` (`apply`, `measure`, `measurePovm`).
+    ///
+    /// @param qubit Target `QubitId`.
+    /// @param method Method identifier.
+    /// @param arguments Method arguments.
+    /// @param binding_hint Optional enclosing `let` name.
+    /// @param span Source span.
+    /// @return Resulting `CompileValue` or `Err(LowerError)`.
+    fn lower_qubit_method(
+        &mut self,
+        qubit: QubitId,
+        method: &str,
+        arguments: &[CallArgument],
+        binding_hint: Option<&str>,
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        match method {
+            "apply" => {
+                let (label, channel) = self.expect_channel(arguments[0].get_value(), span)?;
+                self.emit_channel_on_qubits(&label, &channel, &[qubit], span)?;
+                Ok(CompileValue::Void)
+            }
+            "measure" => {
+                let name = self.allocate_readout_name(binding_hint, "qubit_measurement");
+                self.circuit.push_readout(Readout::new(
+                    name.clone(),
+                    vec![qubit],
+                    ReadoutKind::Bitstring,
+                ));
+                Ok(CompileValue::ReadoutRef(name))
+            }
+            "measurePovm" => {
+                let (label, povm) = self.expect_povm(arguments[0].get_value(), span)?;
+                self.emit_povm_readout(&label, &povm, vec![qubit], binding_hint, span)
+            }
+            _ => Err(LowerError::new(
+                format!("Unknown Qubit method '{}'", method),
+                span,
+            )),
+        }
+    }
+
+    /// Lowers static `DensityMatrix.*` factory constructors.
+    ///
+    /// @param method Factory method name.
+    /// @param arguments Constructor arguments.
+    /// @param span Source span.
+    /// @return `CompileValue::DensityMatrix` or `Err(LowerError)`.
+    fn lower_density_matrix_constructor(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let state = match method {
+            "basis" => {
+                let dim = self.expect_usize(arguments[0].get_value(), "dimension", span)?;
+                let idx = self.expect_usize(arguments[1].get_value(), "basis index", span)?;
+                DensityMatrix::basis(dim, idx).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "plus" => DensityMatrix::plus(),
+            "minus" => DensityMatrix::minus(),
+            "maximallyMixed" => {
+                let dim = self.expect_usize(arguments[0].get_value(), "dimension", span)?;
+                DensityMatrix::maximally_mixed(dim).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "bellPhiPlus" => DensityMatrix::bell_phi_plus(),
+            "bellPsiMinus" => DensityMatrix::bell_psi_minus(),
+            "werner" => {
+                let vis = self.expect_float(arguments[0].get_value(), "visibility", span)?;
+                DensityMatrix::werner(vis).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "mix" => {
+                let raw_weights = self.lower_expr(arguments[0].get_value(), None)?;
+                let weights = Self::extract_float_vec(raw_weights, "mixture weights", span)?;
+                let raw_states = self.lower_expr(arguments[1].get_value(), None)?;
+                let states = Self::extract_density_matrix_vec(raw_states, span)?;
+                if weights.len() != states.len() {
+                    return Err(LowerError::new(
+                        format!(
+                            "DensityMatrix.mix weight count ({}) must match state count ({})",
+                            weights.len(),
+                            states.len()
+                        ),
+                        span,
+                    ));
+                }
+                let ensemble: Vec<(f64, DensityMatrix)> =
+                    weights.into_iter().zip(states.into_iter()).collect();
+                DensityMatrix::mixture(&ensemble).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "fromKet" => {
+                let raw = self.lower_expr(arguments[0].get_value(), None)?;
+                let amps = Self::extract_float_vec(raw, "ket amplitudes", span)?;
+                let ket: Vec<Complex> = amps.into_iter().map(|x| Complex::new(x, 0.0)).collect();
+                DensityMatrix::from_ket(&ket).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "fromMatrix" => {
+                let raw = self.lower_expr(arguments[0].get_value(), None)?;
+                let mat = Self::extract_real_matrix(raw, "DensityMatrix", span)?;
+                DensityMatrix::new(mat).map_err(|msg| LowerError::new(msg, span))?
+            }
+            "fromComplexMatrix" => {
+                let raw_re = self.lower_expr(arguments[0].get_value(), None)?;
+                let raw_im = self.lower_expr(arguments[1].get_value(), None)?;
+                let mat = Self::extract_complex_matrix(raw_re, raw_im, "DensityMatrix", span)?;
+                DensityMatrix::new(mat).map_err(|msg| LowerError::new(msg, span))?
+            }
+            _ => {
+                return Err(LowerError::new(
+                    format!("Unknown DensityMatrix constructor '{}'", method),
+                    span,
+                ));
+            }
+        };
+        Ok(CompileValue::DensityMatrix(state))
+    }
+
+    /// Lowers instance methods on `DensityMatrix`.
+    ///
+    /// @param rho Receiver `DensityMatrix`.
+    /// @param method Instance method name.
+    /// @param arguments Method arguments.
+    /// @param binding_hint Optional enclosing `let` name.
+    /// @param span Source span.
+    /// @return Resulting `CompileValue` or `Err(LowerError)`.
+    fn lower_density_matrix_method(
+        &mut self,
+        rho: &DensityMatrix,
+        method: &str,
+        arguments: &[CallArgument],
+        binding_hint: Option<&str>,
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        match method {
+            "apply" => {
+                let (_, channel) = self.expect_channel(arguments[0].get_value(), span)?;
+                let out = channel
+                    .apply(rho)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::DensityMatrix(out))
+            }
+            "tensor" => {
+                let other = self.expect_density_matrix(arguments[0].get_value(), span)?;
+                Ok(CompileValue::DensityMatrix(rho.tensor(&other)))
+            }
+            "partialTraceA" => {
+                let da = self.expect_usize(arguments[0].get_value(), "dimA", span)?;
+                let db = self.expect_usize(arguments[1].get_value(), "dimB", span)?;
+                let out = rho
+                    .partial_trace_a(da, db)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::DensityMatrix(out))
+            }
+            "partialTraceB" => {
+                let da = self.expect_usize(arguments[0].get_value(), "dimA", span)?;
+                let db = self.expect_usize(arguments[1].get_value(), "dimB", span)?;
+                let out = rho
+                    .partial_trace_b(da, db)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::DensityMatrix(out))
+            }
+            "purify" => {
+                let (ket, _) = rho.purify().map_err(|msg| LowerError::new(msg, span))?;
+                let pure = DensityMatrix::from_ket(&ket)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::DensityMatrix(pure))
+            }
+            "purity" => Ok(CompileValue::Float(rho.purity())),
+            "entropy" => {
+                let s = rho
+                    .von_neumann_entropy()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(s))
+            }
+            "traceDistance" => {
+                let other = self.expect_density_matrix(arguments[0].get_value(), span)?;
+                let td = rho
+                    .trace_distance(&other)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(td))
+            }
+            "fidelity" => {
+                let other = self.expect_density_matrix(arguments[0].get_value(), span)?;
+                let fid = rho
+                    .fidelity(&other)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(fid))
+            }
+            "isPpt" => {
+                let da = self.expect_usize(arguments[0].get_value(), "dimA", span)?;
+                let db = self.expect_usize(arguments[1].get_value(), "dimB", span)?;
+                let ppt = rho
+                    .is_ppt(da, db)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Bool(ppt))
+            }
+            "negativity" => {
+                let da = self.expect_usize(arguments[0].get_value(), "dimA", span)?;
+                let db = self.expect_usize(arguments[1].get_value(), "dimB", span)?;
+                let neg = rho
+                    .negativity(da, db)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(neg))
+            }
+            "concurrence" => {
+                let c = rho
+                    .concurrence()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(c))
+            }
+            "mutualInformation" => {
+                let da = self.expect_usize(arguments[0].get_value(), "dimA", span)?;
+                let db = self.expect_usize(arguments[1].get_value(), "dimB", span)?;
+                let mi = rho
+                    .mutual_information(da, db)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(mi))
+            }
+            "coherentInformation" => {
+                let da = self.expect_usize(arguments[0].get_value(), "dimA", span)?;
+                let db = self.expect_usize(arguments[1].get_value(), "dimB", span)?;
+                let ci = rho
+                    .coherent_information(da, db)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(ci))
+            }
+            "chshWinProbability" => {
+                let chsh = rho
+                    .chsh_win_probability()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Float(chsh))
+            }
+            "dim" => Ok(CompileValue::Int(rho.get_dim() as i64)),
+            "toQubit" => {
+                if rho.get_dim() != 2 {
+                    return Err(LowerError::new(
+                        format!(
+                            "DensityMatrix.toQubit() requires a 2x2 density matrix, got {}x{}",
+                            rho.get_dim(),
+                            rho.get_dim()
+                        ),
+                        span,
+                    ));
+                }
+                let label = binding_hint.unwrap_or("density_qubit");
+                let qubits = self.emit_density_prep_qubits(label, rho, span)?;
+                Ok(CompileValue::Qubit(qubits[0]))
+            }
+            "toRegister" => {
+                let label = binding_hint.unwrap_or("density_register");
+                let qubits = self.emit_density_prep_qubits(label, rho, span)?;
+                Ok(CompileValue::QRegister(qubits))
+            }
+            "measure" => {
+                let name = self.allocate_readout_name(binding_hint, "density_measurement");
+                let mut qubits = self.emit_density_prep_qubits(&name, rho, span)?;
+                // Reverse so DensityPrep big-endian MSB (qubits[0]) maps to MSB of ReadoutOutcome.
+                qubits.reverse();
+                self.circuit.push_readout(Readout::new(
+                    name.clone(),
+                    qubits,
+                    ReadoutKind::Bitstring,
+                ));
+                Ok(CompileValue::ReadoutRef(name))
+            }
+            "measurePovm" => {
+                let (povm_label, povm) = self.expect_povm(arguments[0].get_value(), span)?;
+                let prep_label = binding_hint.unwrap_or("density_povm_state");
+                let qubits = self.emit_density_prep_qubits(prep_label, rho, span)?;
+                self.emit_povm_readout(&povm_label, &povm, qubits, binding_hint, span)
+            }
+            _ => Err(LowerError::new(
+                format!("Unknown DensityMatrix method '{}'", method),
+                span,
+            )),
+        }
+    }
+
+    /// Lowers static `Channel.*` factory constructors.
+    ///
+    /// @param method Static factory method name.
+    /// @param arguments Constructor arguments.
+    /// @param span Source span.
+    /// @return `CompileValue::Channel` or `Err(LowerError)`.
+    fn lower_channel_constructor(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let (label, channel) = match method {
+            "depolarizing" => {
+                let p = self.expect_float(arguments[0].get_value(), "probability", span)?;
+                let ch = QuantumChannel::depolarizing(p)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                (format!("depolarizing_{:.4}", p), ch)
+            }
+            "amplitudeDamping" => {
+                let gamma = self.expect_float(arguments[0].get_value(), "gamma", span)?;
+                let ch = QuantumChannel::amplitude_damping(gamma)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                (format!("amplitude_damping_{:.4}", gamma), ch)
+            }
+            "phaseDamping" => {
+                let lam = self.expect_float(arguments[0].get_value(), "lambda", span)?;
+                let ch = QuantumChannel::phase_damping(lam)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                (format!("phase_damping_{:.4}", lam), ch)
+            }
+            "bitFlip" => {
+                let p = self.expect_float(arguments[0].get_value(), "probability", span)?;
+                let ch =
+                    QuantumChannel::bit_flip(p).map_err(|msg| LowerError::new(msg, span))?;
+                (format!("bit_flip_{:.4}", p), ch)
+            }
+            "phaseFlip" => {
+                let p = self.expect_float(arguments[0].get_value(), "probability", span)?;
+                let ch =
+                    QuantumChannel::phase_flip(p).map_err(|msg| LowerError::new(msg, span))?;
+                (format!("phase_flip_{:.4}", p), ch)
+            }
+            "completelyDephasing" => {
+                let dim = self.expect_usize(arguments[0].get_value(), "dimension", span)?;
+                let ch = QuantumChannel::completely_dephasing(dim)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                (format!("completely_dephasing_{}", dim), ch)
+            }
+            "unitary" => {
+                let raw = self.lower_expr(arguments[0].get_value(), None)?;
+                let mat = Self::extract_real_matrix(raw, "unitary matrix", span)?;
+                let ch = QuantumChannel::unitary(mat)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                ("unitary_channel".to_string(), ch)
+            }
+            "fromKraus" => {
+                let raw = self.lower_expr(arguments[0].get_value(), None)?;
+                let kraus = Self::extract_real_matrix_list(raw, "Kraus operators", span)?;
+                let ch = QuantumChannel::from_kraus(kraus)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                ("kraus_channel".to_string(), ch)
+            }
+            "fromComplexKraus" => {
+                let raw_re = self.lower_expr(arguments[0].get_value(), None)?;
+                let raw_im = self.lower_expr(arguments[1].get_value(), None)?;
+                let kraus =
+                    Self::extract_complex_matrix_list(raw_re, raw_im, "Kraus operators", span)?;
+                let ch = QuantumChannel::from_kraus(kraus)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                ("complex_kraus_channel".to_string(), ch)
+            }
+            "fromChoi" => {
+                let raw_choi = self.lower_expr(arguments[0].get_value(), None)?;
+                let choi = Self::extract_real_matrix(raw_choi, "Choi matrix", span)?;
+                let in_dim = self.expect_usize(arguments[1].get_value(), "inputDim", span)?;
+                let out_dim = self.expect_usize(arguments[2].get_value(), "outputDim", span)?;
+                let ch = QuantumChannel::from_choi(&choi, in_dim, out_dim)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                ("choi_channel".to_string(), ch)
+            }
+            _ => {
+                return Err(LowerError::new(
+                    format!("Unknown Channel constructor '{}'", method),
+                    span,
+                ));
+            }
+        };
+        Ok(CompileValue::Channel { label, channel })
+    }
+
+    /// Lowers instance methods on `Channel`.
+    ///
+    /// @param label Descriptive channel label.
+    /// @param channel Receiver `QuantumChannel`.
+    /// @param method Instance method name.
+    /// @param arguments Method arguments.
+    /// @param span Source span.
+    /// @return Resulting `CompileValue` or `Err(LowerError)`.
+    fn lower_channel_method(
+        &mut self,
+        label: &str,
+        channel: &QuantumChannel,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        match method {
+            "apply" => {
+                let qubits = self.collect_target_qubits(arguments, span)?;
+                self.emit_channel_on_qubits(label, channel, &qubits, span)?;
+                Ok(CompileValue::Void)
+            }
+            "evolve" => {
+                let rho = self.expect_density_matrix(arguments[0].get_value(), span)?;
+                let out = channel
+                    .apply(&rho)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::DensityMatrix(out))
+            }
+            "stinespringEvolve" => {
+                let rho = self.expect_density_matrix(arguments[0].get_value(), span)?;
+                let dilation = channel
+                    .stinespring()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                let out = dilation
+                    .apply(&rho)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::DensityMatrix(out))
+            }
+            "complementary" => {
+                let rho = self.expect_density_matrix(arguments[0].get_value(), span)?;
+                let dilation = channel
+                    .stinespring()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                let env = dilation
+                    .apply_complementary(&rho)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::DensityMatrix(env))
+            }
+            "compose" => {
+                let (other_label, other) = self.expect_channel(arguments[0].get_value(), span)?;
+                let composed = channel
+                    .compose(&other)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Channel {
+                    label: format!("{}_then_{}", label, other_label),
+                    channel: composed,
+                })
+            }
+            "tensor" => {
+                let (other_label, other) = self.expect_channel(arguments[0].get_value(), span)?;
+                let tensored = channel
+                    .tensor(&other)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Channel {
+                    label: format!("{}_tensor_{}", label, other_label),
+                    channel: tensored,
+                })
+            }
+            "isCptp" => {
+                let flag = channel
+                    .is_cptp()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Bool(flag))
+            }
+            "isCompletelyPositive" => {
+                let flag = channel
+                    .is_completely_positive()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Bool(flag))
+            }
+            "isTracePreserving" => {
+                let flag = channel
+                    .is_trace_preserving()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Bool(flag))
+            }
+            "isEntanglementBreaking" => {
+                let flag = channel
+                    .is_entanglement_breaking()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Bool(flag))
+            }
+            "krausRank" => {
+                let rank = channel
+                    .kraus_rank()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Int(rank as i64))
+            }
+            "envDim" => {
+                let dilation = channel
+                    .stinespring()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Int(dilation.get_env_dim() as i64))
+            }
+            "inputDim" => Ok(CompileValue::Int(channel.get_input_dim() as i64)),
+            "outputDim" => Ok(CompileValue::Int(channel.get_output_dim() as i64)),
+            _ => Err(LowerError::new(
+                format!("Unknown Channel method '{}'", method),
+                span,
+            )),
+        }
+    }
+
+    /// Lowers static `POVM.*` factory constructors.
+    ///
+    /// @param method Static factory method name.
+    /// @param arguments Constructor arguments.
+    /// @param span Source span.
+    /// @return `CompileValue::Povm` or `Err(LowerError)`.
+    fn lower_povm_constructor(
+        &mut self,
+        method: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let (label, povm) = match method {
+            "usdZeroVsPlus" => (
+                "usd_zero_vs_plus".to_string(),
+                Povm::usd_zero_vs_plus().map_err(|msg| LowerError::new(msg, span))?,
+            ),
+            "computational" => {
+                let dim = self.expect_usize(arguments[0].get_value(), "dimension", span)?;
+                let p = Povm::computational(dim).map_err(|msg| LowerError::new(msg, span))?;
+                (format!("computational_{}", dim), p)
+            }
+            "pauliX" => (
+                "pauli_x".to_string(),
+                Povm::pauli_x().map_err(|msg| LowerError::new(msg, span))?,
+            ),
+            "pauliY" => (
+                "pauli_y".to_string(),
+                Povm::pauli_y().map_err(|msg| LowerError::new(msg, span))?,
+            ),
+            "pauliZ" => (
+                "pauli_z".to_string(),
+                Povm::pauli_z().map_err(|msg| LowerError::new(msg, span))?,
+            ),
+            "fromEffects" => {
+                let raw = self.lower_expr(arguments[0].get_value(), None)?;
+                let effects = Self::extract_real_matrix_list(raw, "POVM effects", span)?;
+                let p = Povm::new(effects).map_err(|msg| LowerError::new(msg, span))?;
+                ("custom_povm".to_string(), p)
+            }
+            "fromComplexEffects" => {
+                let raw_re = self.lower_expr(arguments[0].get_value(), None)?;
+                let raw_im = self.lower_expr(arguments[1].get_value(), None)?;
+                let effects =
+                    Self::extract_complex_matrix_list(raw_re, raw_im, "POVM effects", span)?;
+                let p = Povm::new(effects).map_err(|msg| LowerError::new(msg, span))?;
+                ("custom_complex_povm".to_string(), p)
+            }
+            _ => {
+                return Err(LowerError::new(
+                    format!("Unknown POVM constructor '{}'", method),
+                    span,
+                ));
+            }
+        };
+        Ok(CompileValue::Povm { label, povm })
+    }
+
+    /// Lowers instance methods on `POVM`.
+    ///
+    /// @param label Descriptive POVM label.
+    /// @param povm Receiver `Povm`.
+    /// @param method Instance method name.
+    /// @param arguments Method arguments.
+    /// @param binding_hint Optional enclosing `let` name.
+    /// @param span Source span.
+    /// @return Resulting `CompileValue` or `Err(LowerError)`.
+    fn lower_povm_method(
+        &mut self,
+        label: &str,
+        povm: &Povm,
+        method: &str,
+        arguments: &[CallArgument],
+        binding_hint: Option<&str>,
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        match method {
+            "probabilities" => {
+                let rho = self.expect_density_matrix(arguments[0].get_value(), span)?;
+                let probs = povm
+                    .probabilities(&rho)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Array(
+                    probs.into_iter().map(CompileValue::Float).collect(),
+                ))
+            }
+            "postState" => {
+                let rho = self.expect_density_matrix(arguments[0].get_value(), span)?;
+                let outcome_idx = self.expect_usize(arguments[1].get_value(), "outcome", span)?;
+                let outcomes = povm
+                    .luders_instrument(&rho)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                let slot = outcomes.get(outcome_idx).ok_or_else(|| {
+                    LowerError::new(
+                        format!(
+                            "POVM outcome index {} out of bounds (numEffects = {})",
+                            outcome_idx,
+                            outcomes.len()
+                        ),
+                        span,
+                    )
+                })?;
+                let post = slot.get_post_state().cloned().ok_or_else(|| {
+                    LowerError::new(
+                        format!(
+                            "POVM outcome {} has zero probability; post-measurement state is undefined",
+                            outcome_idx
+                        ),
+                        span,
+                    )
+                })?;
+                Ok(CompileValue::DensityMatrix(post))
+            }
+            "asChannel" => {
+                let ch = povm
+                    .as_quantum_channel()
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::Channel {
+                    label: format!("{}_qc_channel", label),
+                    channel: ch,
+                })
+            }
+            "measure" => {
+                let qubits = self.collect_target_qubits(&arguments[0..1], span)?;
+                self.emit_povm_readout(label, povm, qubits, binding_hint, span)
+            }
+            "numEffects" => Ok(CompileValue::Int(povm.get_effects().len() as i64)),
+            "dim" => Ok(CompileValue::Int(povm.get_dim() as i64)),
+            _ => Err(LowerError::new(
+                format!("Unknown POVM method '{}'", method),
+                span,
+            )),
+        }
+    }
+
+    /// Validates and emits a `Gate::Channel` instruction onto `qubits`.
+    ///
+    /// @param label Channel label for IR/OpenQASM metadata.
+    /// @param channel Validated CPTP `QuantumChannel`.
+    /// @param qubits Target qubits in Kronecker tensor order (`qubits[0]` = MSB).
+    /// @param span Source span.
+    /// @return `Ok(())` or `Err(LowerError)` on non-CPTP map, dimension mismatch, or duplicate qubit.
+    fn emit_channel_on_qubits(
+        &mut self,
+        label: &str,
+        channel: &QuantumChannel,
+        qubits: &[QubitId],
+        span: Span,
+    ) -> Result<(), LowerError> {
+        if qubits.is_empty() {
+            return Err(LowerError::new("Channel target requires at least one qubit", span));
+        }
+        let mut seen = HashSet::new();
+        for &q in qubits {
+            if !seen.insert(q) {
+                return Err(LowerError::new(
+                    format!("Channel '{}' cannot target {} more than once", label, q),
+                    span,
+                ));
+            }
+        }
+        if channel.get_input_dim() != channel.get_output_dim() {
+            return Err(LowerError::new(
+                format!(
+                    "In-circuit channel '{}' must preserve Hilbert-space dimension (input={}, output={})",
+                    label,
+                    channel.get_input_dim(),
+                    channel.get_output_dim()
+                ),
+                span,
+            ));
+        }
+        let is_cptp = channel
+            .is_cptp()
+            .map_err(|msg| LowerError::new(msg, span))?;
+        if !is_cptp {
+            return Err(LowerError::new(
+                format!(
+                    "Channel '{}' is not completely positive and trace-preserving (CPTP) and cannot be applied in a circuit",
+                    label
+                ),
+                span,
+            ));
+        }
+        let expected_dim = 1usize << qubits.len();
+        if channel.get_input_dim() != expected_dim {
+            return Err(LowerError::new(
+                format!(
+                    "Channel '{}' acts on dimension {}, but target has {} qubit(s) (dimension {})",
+                    label,
+                    channel.get_input_dim(),
+                    qubits.len(),
+                    expected_dim
+                ),
+                span,
+            ));
+        }
+        let kraus_operators: Vec<Vec<Amplitude>> = channel
+            .get_kraus_operators()
+            .iter()
+            .map(Self::matrix_to_amplitudes)
+            .collect();
+        self.circuit.push_gate(Gate::Channel {
+            label: label.to_string(),
+            qubits: qubits.to_vec(),
+            dimension: expected_dim,
+            kraus_operators,
+        });
+        Ok(())
+    }
+
+    /// Allocates $k$ qubits ($2^k = \operatorname{dim}(\rho)$) and emits `Gate::DensityPrep`.
+    ///
+    /// @param label Descriptive preparation label.
+    /// @param state Validated `DensityMatrix`.
+    /// @param span Source span.
+    /// @return Allocated `Vec<QubitId>` in big-endian tensor order.
+    fn emit_density_prep_qubits(
+        &mut self,
+        label: &str,
+        state: &DensityMatrix,
+        span: Span,
+    ) -> Result<Vec<QubitId>, LowerError> {
+        let dim = state.get_dim();
+        if dim < 2 || !dim.is_power_of_two() {
+            return Err(LowerError::new(
+                format!(
+                    "DensityMatrix preparation requires a power-of-two dimension >= 2, got {}",
+                    dim
+                ),
+                span,
+            ));
+        }
+        let num_qubits = dim.trailing_zeros() as usize;
+        let qubits = self.circuit.allocate_register(num_qubits);
+        let entries = Self::matrix_to_amplitudes(state.get_matrix());
+        self.circuit.push_gate(Gate::DensityPrep {
+            label: label.to_string(),
+            qubits: qubits.clone(),
+            dimension: dim,
+            entries,
+        });
+        Ok(qubits)
+    }
+
+    /// Validates dimensions and registers a `ReadoutKind::Povm` readout on `qubits`.
+    ///
+    /// @param label POVM label.
+    /// @param povm Validated `Povm`.
+    /// @param qubits Target subsystem qubits in big-endian tensor order.
+    /// @param binding_hint Optional enclosing `let` name.
+    /// @param span Source span.
+    /// @return `CompileValue::ReadoutRef` or `Err(LowerError)`.
+    fn emit_povm_readout(
+        &mut self,
+        label: &str,
+        povm: &Povm,
+        qubits: Vec<QubitId>,
+        binding_hint: Option<&str>,
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let expected_dim = 1usize << qubits.len();
+        if povm.get_dim() != expected_dim {
+            return Err(LowerError::new(
+                format!(
+                    "POVM '{}' acts on dimension {}, but target has {} qubit(s) (dimension {})",
+                    label,
+                    povm.get_dim(),
+                    qubits.len(),
+                    expected_dim
+                ),
+                span,
+            ));
+        }
+        let effects: Vec<Vec<Amplitude>> = povm
+            .get_effects()
+            .iter()
+            .map(Self::matrix_to_amplitudes)
+            .collect();
+        let name = self.allocate_readout_name(binding_hint, "povm_measurement");
+        self.circuit.push_readout(Readout::new(
+            name.clone(),
+            qubits,
+            ReadoutKind::Povm {
+                label: label.to_string(),
+                dimension: expected_dim,
+                effects,
+            },
+        ));
+        Ok(CompileValue::ReadoutRef(name))
+    }
+
+    /// Flattens one or more `Qubit`/`QRegister` arguments into an ordered `Vec<QubitId>`.
+    ///
+    /// @param arguments Target argument slice.
+    /// @param span Source span.
+    /// @return Ordered qubit slice or `Err(LowerError)`.
+    fn collect_target_qubits(
+        &mut self,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Result<Vec<QubitId>, LowerError> {
+        let mut qubits = Vec::new();
+        for arg in arguments {
+            match self.lower_expr(arg.get_value(), None)? {
+                CompileValue::Qubit(q) => qubits.push(q),
+                CompileValue::QRegister(reg) => qubits.extend(reg),
+                _ => {
+                    return Err(LowerError::new(
+                        "Expected Qubit or QRegister target operand",
+                        arg.get_span(),
+                    ));
+                }
+            }
+        }
+        if qubits.is_empty() {
+            return Err(LowerError::new("Expected at least one target qubit", span));
+        }
+        Ok(qubits)
+    }
+
+    /// Evaluates `expr` and expects a `CompileValue::DensityMatrix`.
+    ///
+    /// @param expr Expression to evaluate.
+    /// @param span Source span.
+    /// @return `DensityMatrix` or `Err(LowerError)`.
+    fn expect_density_matrix(
+        &mut self,
+        expr: &Expr,
+        span: Span,
+    ) -> Result<DensityMatrix, LowerError> {
+        match self.lower_expr(expr, None)? {
+            CompileValue::DensityMatrix(rho) => Ok(rho),
+            _ => Err(LowerError::new("Expected DensityMatrix operand", span)),
+        }
+    }
+
+    /// Evaluates `expr` and expects a `CompileValue::Channel`.
+    ///
+    /// @param expr Expression to evaluate.
+    /// @param span Source span.
+    /// @return `(label, QuantumChannel)` tuple or `Err(LowerError)`.
+    fn expect_channel(
+        &mut self,
+        expr: &Expr,
+        span: Span,
+    ) -> Result<(String, QuantumChannel), LowerError> {
+        match self.lower_expr(expr, None)? {
+            CompileValue::Channel { label, channel } => Ok((label, channel)),
+            _ => Err(LowerError::new("Expected Channel operand", span)),
+        }
+    }
+
+    /// Evaluates `expr` and expects a `CompileValue::Povm`.
+    ///
+    /// @param expr Expression to evaluate.
+    /// @param span Source span.
+    /// @return `(label, Povm)` tuple or `Err(LowerError)`.
+    fn expect_povm(&mut self, expr: &Expr, span: Span) -> Result<(String, Povm), LowerError> {
+        match self.lower_expr(expr, None)? {
+            CompileValue::Povm { label, povm } => Ok((label, povm)),
+            _ => Err(LowerError::new("Expected POVM operand", span)),
+        }
+    }
+
+    /// Converts a dense QIT `Matrix` into row-major IR `Amplitude` entries.
+    ///
+    /// @param mat Complex matrix.
+    /// @return Flat row-major `Vec<Amplitude>`.
+    fn matrix_to_amplitudes(mat: &Matrix) -> Vec<Amplitude> {
+        mat.get_entries()
+            .iter()
+            .map(|z| Amplitude::new(z.get_re(), z.get_im()))
+            .collect()
+    }
+
+    /// Extracts a `Vec<f64>` from a `CompileValue::Array` of numeric values.
+    ///
+    /// @param value Evaluated array value.
+    /// @param role Contextual label.
+    /// @param span Source span.
+    /// @return Vector of `f64` or `Err(LowerError)`.
+    fn extract_float_vec(
+        value: CompileValue,
+        role: &str,
+        span: Span,
+    ) -> Result<Vec<f64>, LowerError> {
+        match value {
+            CompileValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(Self::extract_float(item, role, span)?);
+                }
+                Ok(out)
+            }
+            _ => Err(LowerError::new(
+                format!("Expected Array<Float> for {}", role),
+                span,
+            )),
+        }
+    }
+
+    /// Extracts a `Vec<DensityMatrix>` from a `CompileValue::Array`.
+    ///
+    /// @param value Evaluated array value.
+    /// @param span Source span.
+    /// @return Vector of `DensityMatrix` or `Err(LowerError)`.
+    fn extract_density_matrix_vec(
+        value: CompileValue,
+        span: Span,
+    ) -> Result<Vec<DensityMatrix>, LowerError> {
+        let CompileValue::Array(items) = value else {
+            return Err(LowerError::new(
+                "Expected Array<DensityMatrix> for mixture states",
+                span,
+            ));
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                CompileValue::DensityMatrix(rho) => out.push(rho),
+                _ => {
+                    return Err(LowerError::new(
+                        "Expected DensityMatrix element in mixture states array",
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Extracts a real-valued `Matrix` from a 2D `Array<Array<Float>>` literal.
+    ///
+    /// @param value Evaluated 2D array value.
+    /// @param role Contextual label.
+    /// @param span Source span.
+    /// @return Constructed `Matrix` or `Err(LowerError)`.
+    fn extract_real_matrix(
+        value: CompileValue,
+        role: &str,
+        span: Span,
+    ) -> Result<Matrix, LowerError> {
+        let CompileValue::Array(rows) = value else {
+            return Err(LowerError::new(
+                format!("Expected 2D Array<Array<Float>> for {}", role),
+                span,
+            ));
+        };
+        if rows.is_empty() {
+            return Err(LowerError::new(format!("{} cannot be empty", role), span));
+        }
+        let num_rows = rows.len();
+        let mut num_cols = None;
+        let mut entries = Vec::new();
+        for row_val in rows {
+            let row = Self::extract_float_vec(row_val, role, span)?;
+            let cols = *num_cols.get_or_insert(row.len());
+            if row.len() != cols || cols == 0 {
+                return Err(LowerError::new(
+                    format!("Ragged or empty row in {}", role),
+                    span,
+                ));
+            }
+            for x in row {
+                entries.push(Complex::new(x, 0.0));
+            }
+        }
+        Matrix::from_entries(num_rows, num_cols.unwrap_or(0), entries)
+            .map_err(|msg| LowerError::new(msg, span))
+    }
+
+    /// Extracts a complex-valued `Matrix` from matching real and imaginary 2D arrays.
+    ///
+    /// @param real_val Evaluated real-part 2D array.
+    /// @param imag_val Evaluated imaginary-part 2D array.
+    /// @param role Contextual label.
+    /// @param span Source span.
+    /// @return Constructed complex `Matrix` or `Err(LowerError)`.
+    fn extract_complex_matrix(
+        real_val: CompileValue,
+        imag_val: CompileValue,
+        role: &str,
+        span: Span,
+    ) -> Result<Matrix, LowerError> {
+        let re_mat = Self::extract_real_matrix(real_val, role, span)?;
+        let im_mat = Self::extract_real_matrix(imag_val, role, span)?;
+        if re_mat.get_rows() != im_mat.get_rows() || re_mat.get_cols() != im_mat.get_cols() {
+            return Err(LowerError::new(
+                format!(
+                    "Real ({}x{}) and imaginary ({}x{}) matrices for {} must have identical shapes",
+                    re_mat.get_rows(),
+                    re_mat.get_cols(),
+                    im_mat.get_rows(),
+                    im_mat.get_cols(),
+                    role
+                ),
+                span,
+            ));
+        }
+        let entries: Vec<Complex> = re_mat
+            .get_entries()
+            .iter()
+            .zip(im_mat.get_entries().iter())
+            .map(|(r, i)| Complex::new(r.get_re(), i.get_re()))
+            .collect();
+        Matrix::from_entries(re_mat.get_rows(), re_mat.get_cols(), entries)
+            .map_err(|msg| LowerError::new(msg, span))
+    }
+
+    /// Extracts a list of real-valued `Matrix` operators from `Array<Array<Array<Float>>>`.
+    ///
+    /// @param value Evaluated 3D array value.
+    /// @param role Contextual label.
+    /// @param span Source span.
+    /// @return Vector of `Matrix` or `Err(LowerError)`.
+    fn extract_real_matrix_list(
+        value: CompileValue,
+        role: &str,
+        span: Span,
+    ) -> Result<Vec<Matrix>, LowerError> {
+        let CompileValue::Array(mats) = value else {
+            return Err(LowerError::new(
+                format!("Expected 3D Array<Array<Array<Float>>> for {}", role),
+                span,
+            ));
+        };
+        let mut out = Vec::with_capacity(mats.len());
+        for m in mats {
+            out.push(Self::extract_real_matrix(m, role, span)?);
+        }
+        Ok(out)
+    }
+
+    /// Extracts a list of complex-valued `Matrix` operators from matching real and imaginary 3D arrays.
+    ///
+    /// @param real_val Evaluated real-part 3D array.
+    /// @param imag_val Evaluated imaginary-part 3D array.
+    /// @param role Contextual label.
+    /// @param span Source span.
+    /// @return Vector of complex `Matrix` or `Err(LowerError)`.
+    fn extract_complex_matrix_list(
+        real_val: CompileValue,
+        imag_val: CompileValue,
+        role: &str,
+        span: Span,
+    ) -> Result<Vec<Matrix>, LowerError> {
+        let CompileValue::Array(re_list) = real_val else {
+            return Err(LowerError::new(
+                format!("Expected 3D real array for {}", role),
+                span,
+            ));
+        };
+        let CompileValue::Array(im_list) = imag_val else {
+            return Err(LowerError::new(
+                format!("Expected 3D imaginary array for {}", role),
+                span,
+            ));
+        };
+        if re_list.len() != im_list.len() {
+            return Err(LowerError::new(
+                format!(
+                    "Real operator count ({}) must match imaginary operator count ({}) for {}",
+                    re_list.len(),
+                    im_list.len(),
+                    role
+                ),
+                span,
+            ));
+        }
+        let mut out = Vec::with_capacity(re_list.len());
+        for (r, i) in re_list.into_iter().zip(im_list.into_iter()) {
+            out.push(Self::extract_complex_matrix(r, i, role, span)?);
+        }
+        Ok(out)
     }
 
     /// Lowers indexed access `reg[i]` or `arr[i]`.

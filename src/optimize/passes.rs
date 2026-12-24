@@ -184,8 +184,14 @@ fn simplify_adjacent_pairs(gates: &[Gate], changed: &mut bool) -> Vec<Gate> {
         let Some(gate_i) = active[i].clone() else {
             continue;
         };
-        // Never reorder or cancel synthesized multi-qubit unitary blocks or state preparations.
-        if matches!(gate_i, Gate::StatePrep { .. } | Gate::UnitaryMatrix { .. }) {
+        // Never reorder or cancel synthesized multi-qubit blocks, state preps, or open-system channels.
+        if matches!(
+            gate_i,
+            Gate::StatePrep { .. }
+                | Gate::UnitaryMatrix { .. }
+                | Gate::Channel { .. }
+                | Gate::DensityPrep { .. }
+        ) {
             continue;
         }
         let qubits_i = gate_i.get_qubits();

@@ -325,6 +325,29 @@ impl QuantumChannel {
         Self::from_kraus(vec![k0, k1])
     }
 
+    /// Constructs the single-qubit phase-flip channel $\mathcal{Z}_p(\rho) = (1-p)\rho + p Z\rho Z$.
+    ///
+    /// @param prob Phase-flip probability $p \in [0, 1]$.
+    /// @return Phase-flip `QuantumChannel`.
+    pub fn phase_flip(prob: f64) -> Result<Self, String> {
+        if !(0.0..=1.0).contains(&prob) {
+            return Err(format!("Phase-flip probability must lie in [0, 1], got {}", prob));
+        }
+        let k0 = Matrix::identity(2).scale(Complex::new((1.0 - prob).sqrt(), 0.0));
+        let k1 = Matrix::from_entries(
+            2,
+            2,
+            vec![
+                Complex::ONE,
+                Complex::ZERO,
+                Complex::ZERO,
+                Complex::new(-1.0, 0.0),
+            ],
+        )?
+        .scale(Complex::new(prob.sqrt(), 0.0));
+        Self::from_kraus(vec![k0, k1])
+    }
+
     /// Constructs the completely dephasing channel $\Delta(\rho) = \sum_{i=0}^{d-1} |i\rangle\langle i|\rho|i\rangle\langle i|$.
     ///
     /// @param dim Hilbert space dimension $d \ge 1$.
@@ -526,6 +549,22 @@ impl QuantumChannel {
         }
         Self::from_kraus(composed)
     }
+
+    /// Forms the parallel tensor product channel $\Lambda_1 \otimes \Lambda_2$.
+    ///
+    /// Kraus operators are $\{K_i \otimes L_j\}$ for all $K_i \in \Lambda_1$ and $L_j \in \Lambda_2$.
+    ///
+    /// @param other Right-hand `QuantumChannel`.
+    /// @return Composite tensor-product `QuantumChannel`.
+    pub fn tensor(&self, other: &Self) -> Result<Self, String> {
+        let mut kraus = Vec::with_capacity(self.kraus_operators.len() * other.kraus_operators.len());
+        for k_a in &self.kraus_operators {
+            for k_b in &other.kraus_operators {
+                kraus.push(k_a.tensor(k_b));
+            }
+        }
+        Self::from_kraus(kraus)
+    }
 }
 
 /// Outcome returned by applying a Lüders quantum instrument to a `DensityMatrix`.
@@ -596,6 +635,80 @@ impl Povm {
             return Err("POVM effects do not sum to the identity operator".to_string());
         }
         Ok(Self { dim, effects })
+    }
+
+    /// Returns the Hilbert-space dimension $d$ acted on by this POVM.
+    ///
+    /// @return Dimension $d$.
+    pub fn get_dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Returns an immutable slice of all positive semidefinite effect matrices $\{M_i\}$.
+    ///
+    /// @return Slice of effect `Matrix` operators.
+    pub fn get_effects(&self) -> &[Matrix] {
+        &self.effects
+    }
+
+    /// Constructs the $d$-outcome projective computational-basis POVM $\{|k\rangle\langle k|\}_{k=0}^{d-1}$.
+    ///
+    /// @param dim Hilbert-space dimension $d \ge 1$.
+    /// @return Projective computational-basis `Povm`.
+    pub fn computational(dim: usize) -> Result<Self, String> {
+        if dim == 0 {
+            return Err("POVM dimension must be at least 1".to_string());
+        }
+        let mut effects = Vec::with_capacity(dim);
+        for k in 0..dim {
+            let mut proj = Matrix::zeros(dim, dim);
+            proj.set(k, k, Complex::ONE);
+            effects.push(proj);
+        }
+        Self::new(effects)
+    }
+
+    /// Constructs the single-qubit Pauli-X projective POVM $\{|+\rangle\langle +|, |-\rangle\langle -|\}$.
+    ///
+    /// @return Two-outcome Pauli-X `Povm`.
+    pub fn pauli_x() -> Result<Self, String> {
+        let plus = [
+            Complex::new(std::f64::consts::FRAC_1_SQRT_2, 0.0),
+            Complex::new(std::f64::consts::FRAC_1_SQRT_2, 0.0),
+        ];
+        let minus = [
+            Complex::new(std::f64::consts::FRAC_1_SQRT_2, 0.0),
+            Complex::new(-std::f64::consts::FRAC_1_SQRT_2, 0.0),
+        ];
+        Self::new(vec![
+            Matrix::outer_product(&plus, &plus),
+            Matrix::outer_product(&minus, &minus),
+        ])
+    }
+
+    /// Constructs the single-qubit Pauli-Y projective POVM $\{|+i\rangle\langle +i|, |-i\rangle\langle -i|\}$.
+    ///
+    /// @return Two-outcome Pauli-Y `Povm`.
+    pub fn pauli_y() -> Result<Self, String> {
+        let plus_i = [
+            Complex::new(std::f64::consts::FRAC_1_SQRT_2, 0.0),
+            Complex::new(0.0, std::f64::consts::FRAC_1_SQRT_2),
+        ];
+        let minus_i = [
+            Complex::new(std::f64::consts::FRAC_1_SQRT_2, 0.0),
+            Complex::new(0.0, -std::f64::consts::FRAC_1_SQRT_2),
+        ];
+        Self::new(vec![
+            Matrix::outer_product(&plus_i, &plus_i),
+            Matrix::outer_product(&minus_i, &minus_i),
+        ])
+    }
+
+    /// Constructs the single-qubit Pauli-Z projective POVM $\{|0\rangle\langle 0|, |1\rangle\langle 1|\}$.
+    ///
+    /// @return Two-outcome Pauli-Z `Povm`.
+    pub fn pauli_z() -> Result<Self, String> {
+        Self::computational(2)
     }
 
     /// Constructs the 3-outcome optimal Unambiguous State Discrimination (USD) POVM for $|0\rangle$ vs $|+\rangle$.

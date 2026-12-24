@@ -64,7 +64,7 @@
   - **Grover's Search (`Array.quantumSearch`)**: Pure elementary-gate synthesis using Barenco's recursive multi-controlled phase decomposition with zero extra ancilla qubits.
   - **QFT / Inverse QFT / QPE (`QRegister.qft`, `inverseQft`, `qpe`)**: Exact little-endian Hadamard + $CP(\pm \pi / 2^d)$ + bit-reversal `SWAP` synthesis.
 - `src/optimize/` (`passes`): Fixed-point algebraic optimizer performing zero-angle rotation elimination, Clifford folding ($S^2 = Z$, $T^2 = S$), adjacent rotation merging, and dependency-aware self-inverse cancellation across commuting disjoint-qubit gates.
-- `src/simulator/` (`complex`, `statevector`, `sampler`): Contiguous `#[repr(C)]` 16-byte `Complex` statevector simulator using bit-stride loops, SplitMix64 + Xoshiro256++ deterministic shot sampling, and global-phase-invariant differential equivalence verification.
+- `src/simulator/` (`complex`, `statevector`, `density`, `sampler`): Contiguous `#[repr(C)]` 16-byte `Complex` statevector simulator using bit-stride loops, exact density-matrix simulator (`DensityState`) supporting in-circuit Kraus `Channel` ops, mixed-state `DensityPrep`, and generalized `POVM` readouts (with automatic pure-statevector dispatch when a circuit is unitary), SplitMix64 + Xoshiro256++ deterministic shot sampling, and global-phase-invariant / density-matrix differential equivalence verification.
 - `src/qit/` (`matrix`, `state`, `channel`): General Quantum Information Theory core implementing dense complex matrix algebra with Hermitian Jacobi eigendecomposition, `DensityMatrix` (partial trace, canonical purification, von Neumann entropy, mutual/coherent information, trace distance, Uhlmann–Jozsa fidelity, partial transpose / Peres–Horodecki PPT criterion, negativity, Wootters concurrence, and CHSH Bell nonlocality), `QuantumChannel` (Kraus operators, Choi–Jamiołkowski isomorphism, CP/TP and Horodecki entanglement-breaking verification, minimal Stinespring dilation $V$ and complementary channel $\Lambda^c$), `Povm` (optimal USD POVM, Lüders instruments, and quantum-to-classical channel lifting).
 - `src/mbqc/` (`graph_state`, `calculus`, `simulator`, `blind`): Measurement-Based Quantum Computing engine implementing graph-state synthesis (`Graph.toGraphState()`, `Graph.brickwork(rows, cols)`), Pauli stabilizer generator verification ($K_u = X_u \bigotimes_{v \in N(u)} Z_v$), Danos–Kashefi–Panangaden Measurement Calculus (`N`, `E`, `M`, `X`, `Z`), definiteness checking (`D0`–`D3`), NEMC standardization, causal flow synthesis/verification (`OpenGraph`), branch-complete strong-determinism simulation across all $2^m$ branches, UBQC Protocol 1 (correctness + information-theoretic blindness), and VUBQC trap-and-dummy verification.
 - `src/algorithms/` (`adiabatic`, `bernstein_vazirani`, `shor`): High-level quantum algorithms from Sorbonne QAlg Lectures 1 & 3 — Adiabatic MaxCut (`Graph.maxCutAdiabatic`, compiled into pure elementary 2nd-order Suzuki–Trotter gates + symmetry-sector spectral gap analyzer), 2D Adiabatic Grover (linear and Roland–Cerf local schedule), single-query Bernstein–Vazirani (`QRegister.bernsteinVazirani`, phase and bit-oracle kickback modes), and Shor's quantum order-finding + continued-fractions integer factoring.
@@ -165,9 +165,17 @@
 - `test_multiparameter_qfim_bloch_sphere_and_depolarizing`: Proves Bloch-sphere QFIM equals $\operatorname{diag}(1, \sin^2\theta)$ and scales by $(1 - 4p/3)^2$ under depolarizing noise.
 - `test_frequentist_mle_bayesian_inference_and_qcrb`: Proves 4-qubit GHZ parity inference saturates $I = F_Q = 16$ and both Frequentist MLE and Bayesian posterior converge to the Heisenberg QCRB.
 
+### First-Class `.ql` Open Quantum Systems Suite (`tests/open_quantum_systems_surface_tests.rs`)
+
+- `test_noisy_bell_circuit_depolarizing_and_amplitude_damping`: Proves in-circuit `.ql` `Channel.depolarizing` / `Channel.amplitudeDamping` and tensor-product `depol.tensor(damp)` agree bit-for-bit with exact QIT density-matrix evolution (purity, von Neumann entropy, trace, and marginal probabilities).
+- `test_povm_usd_and_pauli_measurements_on_pure_and_noisy_circuits`: Proves `POVM.usdZeroVsPlus()`, `POVM.pauliX()`, and custom `POVM.fromEffects(...)` produce exact Born-rule probabilities on both pure `Statevector` circuits and noisy `DensityState` circuits.
+- `test_density_matrix_algebra_stinespring_and_compile_time_qit_control_flow`: Proves first-class `.ql` `DensityMatrix`, `Channel`, and `POVM` compile-time algebra (Stinespring, complementary channel, purification, PPT/concurrence/CHSH, Lüders post-state, `toRegister()`, big-endian ordering, and QIT-driven `if` control flow).
+- `test_open_system_affine_no_cloning_and_cptp_safety`: Proves static rejection of `UseAfterMeasure` after `measurePovm`, `NoCloningViolation` on duplicate multi-qubit channel targets, and lowering rejection of non-CPTP channels in circuits.
+- `test_optimizer_channel_barriers_differential_verify_and_qasm`: Proves the optimizer preserves non-unitary channel barriers while simplifying commuting gates around them, passes noisy differential verification with unit fidelity, and emits OpenQASM 3.0 `pragma qlang.channel` / `pragma qlang.povm`.
+
 ### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
 
-- Verifies all 25 end-to-end TypeScript tests across Quantum Walks, Grover Search, QPE, no-cloning checks, `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, `analyzeCqSecrecy()`, `StabilizerCode` QECC, `compareSqlVsHeisenberg()`, `evaluateBlochQfim()`, and `runPhaseInference()`.
+- Verifies all 26 end-to-end TypeScript tests across Quantum Walks, Grover Search, QPE, no-cloning checks, first-class `.ql` open quantum systems (`DensityMatrix`, `Channel`, `POVM`, noisy circuits), `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, `analyzeCqSecrecy()`, `StabilizerCode` QECC, `compareSqlVsHeisenberg()`, `evaluateBlochQfim()`, and `runPhaseInference()`.
 
 ## How to Build, Run, and Test
 
@@ -200,9 +208,11 @@ node --test tests\sdk.test.ts
 # Simulate discrete & continuous quantum walks on K_4
 .\target\release\qlang.exe run examples\quantum_walk.ql
 
-# Simulate Grover's search and QFT/QPE
+# Simulate Grover's search, QFT/QPE, and open quantum systems (noisy Bell + USD POVM)
 .\target\release\qlang.exe run examples\grover_search.ql
 .\target\release\qlang.exe run examples\qft_qpe.ql
+.\target\release\qlang.exe run examples\open_quantum_systems.ql
+.\target\release\qlang.exe verify examples\open_quantum_systems.ql
 
 # Differentially verify unoptimized vs. optimized statevectors
 .\target\release\qlang.exe verify examples\grover_search.ql

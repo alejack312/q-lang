@@ -21,6 +21,9 @@ pub enum Type {
     Graph,
     Qubit,
     QRegister,
+    DensityMatrix,
+    Channel,
+    Povm,
     Measurement,
     WalkResult,
     SearchResult,
@@ -28,6 +31,12 @@ pub enum Type {
     Void,
     /// Namespace sentinel representing the static `Graph` type constructor.
     GraphNamespace,
+    /// Namespace sentinel representing the static `DensityMatrix` type constructor.
+    DensityMatrixNamespace,
+    /// Namespace sentinel representing the static `Channel` type constructor.
+    ChannelNamespace,
+    /// Namespace sentinel representing the static `POVM` type constructor.
+    PovmNamespace,
     Array(Box<Type>),
 }
 
@@ -45,6 +54,9 @@ impl Type {
             TypeAnnotation::Graph => Type::Graph,
             TypeAnnotation::Qubit => Type::Qubit,
             TypeAnnotation::QRegister => Type::QRegister,
+            TypeAnnotation::DensityMatrix => Type::DensityMatrix,
+            TypeAnnotation::Channel => Type::Channel,
+            TypeAnnotation::Povm => Type::Povm,
             TypeAnnotation::Measurement => Type::Measurement,
             TypeAnnotation::WalkResult => Type::WalkResult,
             TypeAnnotation::SearchResult => Type::SearchResult,
@@ -68,7 +80,8 @@ impl Type {
         matches!(self, Type::Int | Type::Float)
     }
 
-    /// Checks whether a value of type `self` is assignable to `expected` (allowing `Int -> Float`).
+    /// Checks whether a value of type `self` is assignable to `expected` (allowing `Int -> Float`,
+    /// recursively across nested `Array<...>` matrix literals).
     ///
     /// @param expected Target type required by an annotation or parameter.
     /// @return `true` when compatible.
@@ -76,7 +89,26 @@ impl Type {
         if self == expected {
             return true;
         }
-        matches!((self, expected), (Type::Int, Type::Float))
+        match (self, expected) {
+            (Type::Int, Type::Float) => true,
+            (Type::Array(a), Type::Array(b)) => a.is_compatible_with(b),
+            _ => false,
+        }
+    }
+
+    /// Computes the widened common type for two array elements when numeric promotion applies.
+    ///
+    /// @param other Another element type in the same array literal.
+    /// @return `Some(widened)` if compatible, or `None` if incompatible.
+    pub fn widen_with(&self, other: &Type) -> Option<Type> {
+        if self == other {
+            return Some(self.clone());
+        }
+        match (self, other) {
+            (Type::Int, Type::Float) | (Type::Float, Type::Int) => Some(Type::Float),
+            (Type::Array(a), Type::Array(b)) => a.widen_with(b).map(|t| Type::Array(Box::new(t))),
+            _ => None,
+        }
     }
 }
 
@@ -94,12 +126,18 @@ impl fmt::Display for Type {
             Type::Graph => write!(f, "Graph"),
             Type::Qubit => write!(f, "Qubit"),
             Type::QRegister => write!(f, "QRegister"),
+            Type::DensityMatrix => write!(f, "DensityMatrix"),
+            Type::Channel => write!(f, "Channel"),
+            Type::Povm => write!(f, "POVM"),
             Type::Measurement => write!(f, "Measurement"),
             Type::WalkResult => write!(f, "WalkResult"),
             Type::SearchResult => write!(f, "SearchResult"),
             Type::PhaseResult => write!(f, "PhaseResult"),
             Type::Void => write!(f, "Void"),
             Type::GraphNamespace => write!(f, "Graph (namespace)"),
+            Type::DensityMatrixNamespace => write!(f, "DensityMatrix (namespace)"),
+            Type::ChannelNamespace => write!(f, "Channel (namespace)"),
+            Type::PovmNamespace => write!(f, "POVM (namespace)"),
             Type::Array(inner) => write!(f, "Array<{}>", inner),
         }
     }
