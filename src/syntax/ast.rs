@@ -17,6 +17,7 @@ pub enum TypeAnnotation {
     Int,
     Float,
     Bool,
+    Bit,
     String,
     Graph,
     Hypergraph,
@@ -44,6 +45,7 @@ impl fmt::Display for TypeAnnotation {
             TypeAnnotation::Int => write!(f, "Int"),
             TypeAnnotation::Float => write!(f, "Float"),
             TypeAnnotation::Bool => write!(f, "Bool"),
+            TypeAnnotation::Bit => write!(f, "Bit"),
             TypeAnnotation::String => write!(f, "String"),
             TypeAnnotation::Graph => write!(f, "Graph"),
             TypeAnnotation::Hypergraph => write!(f, "Hypergraph"),
@@ -268,6 +270,19 @@ pub enum Statement {
         else_branch: Vec<Statement>,
         span: Span,
     },
+    /// Bounded runtime classical feedback loop: `while (cond[, max: N]) { ... }`
+    While {
+        condition: Expr,
+        max_iterations: Option<Expr>,
+        body: Vec<Statement>,
+        span: Span,
+    },
+    /// Reassignment of a runtime classical `Bit` variable: `b = q.measureBit();`
+    Assign {
+        name: String,
+        value: Expr,
+        span: Span,
+    },
 }
 
 impl Statement {
@@ -281,7 +296,9 @@ impl Statement {
             | Statement::Return { span, .. }
             | Statement::ForRange { span, .. }
             | Statement::ForCStyle { span, .. }
-            | Statement::If { span, .. } => *span,
+            | Statement::If { span, .. }
+            | Statement::While { span, .. }
+            | Statement::Assign { span, .. } => *span,
         }
     }
 }

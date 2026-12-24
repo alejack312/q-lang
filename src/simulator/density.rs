@@ -13,10 +13,11 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends ir::circuit, qit::matrix, qit::state, simulator::complex
 
-use crate::ir::circuit::{Amplitude, Circuit, Gate, QubitId};
+use crate::ir::circuit::{Amplitude, Circuit, Gate, Op, QubitId};
 use crate::qit::matrix::Matrix;
 use crate::qit::state::DensityMatrix;
 use crate::simulator::complex::Complex;
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// Safety cap on qubit count for full $2^n \times 2^n$ density-matrix simulation (10 qubits = 16 MiB).
@@ -55,16 +56,241 @@ impl DensityState {
         })
     }
 
-    /// Simulates every gate and open-system channel of `circuit` starting from $|0\dots 0\rangle\langle 0\dots 0|$.
+    /// Simulates every instruction of `circuit` (static, noisy, or dynamic) starting from $|0\dots 0\rangle\langle 0\dots 0|$.
     ///
-    /// @param circuit Core Quantum IR `Circuit` (unitary or noisy).
+    /// For dynamic circuits containing mid-circuit measurement, reset, or runtime classical feedback,
+    /// executes the exact quantum instrument over classical-quantum ensembles and returns the marginal
+    /// density operator $\rho = \sum_c \tilde{\rho}_c$.
+    ///
+    /// @param circuit Core Quantum IR `Circuit` (unitary, noisy, or dynamic).
     /// @return Final `DensityState` or `Err(String)` on dimension or capacity error.
     pub fn simulate(circuit: &Circuit) -> Result<Self, String> {
+        if circuit.is_dynamic() {
+            let ensemble = Self::simulate_ensemble(circuit)?;
+            let mut total = Self::zeros(circuit.get_num_qubits())?;
+            for (_, sub_state) in ensemble {
+                total.accumulate(&sub_state);
+            }
+            return Ok(total);
+        }
         let mut state = Self::new(circuit.get_num_qubits())?;
         for gate in circuit.get_gates() {
             state.apply_gate(gate)?;
         }
         Ok(state)
+    }
+
+    /// Executes `circuit` as an exact quantum instrument, returning the unnormalized density state
+    /// $\tilde{\rho}_c$ conditioned on each reachable classical bit assignment $c$ (where $\operatorname{Tr}(\tilde{\rho}_c) = P(c)$).
+    ///
+    /// @param circuit Core Quantum IR `Circuit` to execute.
+    /// @return Map from classical bit vector `c` to unnormalized `DensityState` $\tilde{\rho}_c$.
+    pub fn simulate_ensemble(circuit: &Circuit) -> Result<BTreeMap<Vec<u8>, Self>, String> {
+        let initial = Self::new(circuit.get_num_qubits())?;
+        let mut ensemble = BTreeMap::new();
+        ensemble.insert(vec![0u8; circuit.get_num_cbits()], initial);
+        Self::execute_ops(&mut ensemble, circuit.get_ops())?;
+        Ok(ensemble)
+    }
+
+    /// Executes structured `Op` instructions exactly on a classical-quantum ensemble `BTreeMap<Vec<u8>, DensityState>`.
+    ///
+    /// @param ensemble Mutable map from classical bit assignments to unnormalized sub-states.
+    /// @param ops Ordered slice of IR operations to apply.
+    /// @return `Ok(())` or `Err(String)` on invalid gate dimensions or capacity limits.
+    pub fn execute_ops(
+        ensemble: &mut BTreeMap<Vec<u8>, Self>,
+        ops: &[Op],
+    ) -> Result<(), String> {
+        for op in ops {
+            match op {
+                Op::Gate(gate) => {
+                    for rho in ensemble.values_mut() {
+                        rho.apply_gate(gate)?;
+                    }
+                }
+                Op::MeasureBit { qubit, target } => {
+                    let mut next_ensemble: BTreeMap<Vec<u8>, Self> = BTreeMap::new();
+                    let current = std::mem::take(ensemble);
+                    for (cbits, rho) in current {
+                        for outcome in [0u8, 1u8] {
+                            let projected = rho.project_qubit_unnormalized(*qubit, outcome);
+                            if projected.get_trace() > 1e-15 {
+                                let mut next_cbits = cbits.clone();
+                                if let Some(slot) = next_cbits.get_mut(target.get_index()) {
+                                    *slot = outcome;
+                                }
+                                Self::merge_into_ensemble(&mut next_ensemble, next_cbits, projected);
+                            }
+                        }
+                    }
+                    *ensemble = next_ensemble;
+                }
+                Op::Reset(qubit) => {
+                    for rho in ensemble.values_mut() {
+                        rho.apply_reset(*qubit);
+                    }
+                }
+                Op::IfBit {
+                    condition,
+                    then_ops,
+                    else_ops,
+                } => {
+                    let mut then_ens: BTreeMap<Vec<u8>, Self> = BTreeMap::new();
+                    let mut else_ens: BTreeMap<Vec<u8>, Self> = BTreeMap::new();
+                    let current = std::mem::take(ensemble);
+                    for (cbits, rho) in current {
+                        if condition.evaluate(&cbits) {
+                            Self::merge_into_ensemble(&mut then_ens, cbits, rho);
+                        } else {
+                            Self::merge_into_ensemble(&mut else_ens, cbits, rho);
+                        }
+                    }
+                    if !then_ens.is_empty() {
+                        Self::execute_ops(&mut then_ens, then_ops)?;
+                    }
+                    if !else_ens.is_empty() {
+                        Self::execute_ops(&mut else_ens, else_ops)?;
+                    }
+                    for (cbits, rho) in then_ens {
+                        Self::merge_into_ensemble(ensemble, cbits, rho);
+                    }
+                    for (cbits, rho) in else_ens {
+                        Self::merge_into_ensemble(ensemble, cbits, rho);
+                    }
+                }
+                Op::WhileBit {
+                    condition,
+                    max_iterations,
+                    body,
+                } => {
+                    let mut finished: BTreeMap<Vec<u8>, Self> = BTreeMap::new();
+                    let mut active = std::mem::take(ensemble);
+                    for _ in 0..*max_iterations {
+                        let mut running: BTreeMap<Vec<u8>, Self> = BTreeMap::new();
+                        for (cbits, rho) in active {
+                            if condition.evaluate(&cbits) {
+                                Self::merge_into_ensemble(&mut running, cbits, rho);
+                            } else {
+                                Self::merge_into_ensemble(&mut finished, cbits, rho);
+                            }
+                        }
+                        if running.is_empty() {
+                            active = running;
+                            break;
+                        }
+                        Self::execute_ops(&mut running, body)?;
+                        active = running;
+                    }
+                    for (cbits, rho) in active {
+                        Self::merge_into_ensemble(&mut finished, cbits, rho);
+                    }
+                    *ensemble = finished;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Initializes an all-zero unnormalized density operator buffer for ensemble accumulation.
+    ///
+    /// @param num_qubits Number of qubits ($0 \le n \le \text{MAX\_DENSITY\_SIMULATION\_QUBITS}$).
+    /// @return Zero-filled `DensityState` or `Err(String)` if exceeding qubit cap.
+    pub fn zeros(num_qubits: usize) -> Result<Self, String> {
+        if num_qubits > MAX_DENSITY_SIMULATION_QUBITS {
+            return Err(format!(
+                "Circuit requires {} qubits, exceeding density-matrix simulator cap of {} qubits",
+                num_qubits, MAX_DENSITY_SIMULATION_QUBITS
+            ));
+        }
+        let dim = 1usize << num_qubits;
+        Ok(Self {
+            num_qubits,
+            dim,
+            entries: vec![Complex::ZERO; dim * dim],
+        })
+    }
+
+    /// Adds another density operator `other` entrywise into `self` (used when coalescing branches).
+    ///
+    /// @param other Unnormalized density state of identical dimension.
+    pub fn accumulate(&mut self, other: &Self) {
+        for (dst, src) in self.entries.iter_mut().zip(other.entries.iter()) {
+            *dst += *src;
+        }
+    }
+
+    /// Projects `self` onto computational basis outcome `outcome` (`0` or `1`) of `qubit` without renormalizing:
+    /// computes $P_m \rho P_m$ where $P_m = |m\rangle\langle m|$.
+    ///
+    /// @param qubit Measured `QubitId`.
+    /// @param outcome Computational basis outcome (`0` or `1`).
+    /// @return Unnormalized projected `DensityState` with trace equal to $P(\text{outcome})$.
+    pub fn project_qubit_unnormalized(&self, qubit: QubitId, outcome: u8) -> Self {
+        let mask = 1usize << qubit.get_index();
+        let want_set = outcome != 0;
+        let dim = self.dim;
+        let mut out = vec![Complex::ZERO; dim * dim];
+        for r in 0..dim {
+            if ((r & mask) != 0) != want_set {
+                continue;
+            }
+            let row_off = r * dim;
+            for c in 0..dim {
+                if ((c & mask) != 0) == want_set {
+                    out[row_off + c] = self.entries[row_off + c];
+                }
+            }
+        }
+        Self {
+            num_qubits: self.num_qubits,
+            dim,
+            entries: out,
+        }
+    }
+
+    /// Applies the exact CPTP active-reset channel $\mathcal{R}_q(\rho) = |0\rangle\langle 0|\rho|0\rangle\langle 0| + |0\rangle\langle 1|\rho|1\rangle\langle 0|$ to `qubit`.
+    ///
+    /// @param qubit Target `QubitId` to reset to $|0\rangle$.
+    pub fn apply_reset(&mut self, qubit: QubitId) {
+        let mask = 1usize << qubit.get_index();
+        let dim = self.dim;
+        let mut next = vec![Complex::ZERO; dim * dim];
+        for r0 in 0..dim {
+            if (r0 & mask) != 0 {
+                continue;
+            }
+            let r1 = r0 | mask;
+            let dst_row = r0 * dim;
+            let src_row0 = r0 * dim;
+            let src_row1 = r1 * dim;
+            for c0 in 0..dim {
+                if (c0 & mask) != 0 {
+                    continue;
+                }
+                let c1 = c0 | mask;
+                next[dst_row + c0] =
+                    self.entries[src_row0 + c0] + self.entries[src_row1 + c1];
+            }
+        }
+        self.entries = next;
+    }
+
+    /// Merges an unnormalized sub-state into an ensemble map, coalescing matching classical histories.
+    ///
+    /// @param ensemble Destination ensemble map.
+    /// @param cbits Classical bit assignment key.
+    /// @param rho Unnormalized sub-state to insert or accumulate.
+    fn merge_into_ensemble(
+        ensemble: &mut BTreeMap<Vec<u8>, Self>,
+        cbits: Vec<u8>,
+        rho: Self,
+    ) {
+        if let Some(existing) = ensemble.get_mut(&cbits) {
+            existing.accumulate(&rho);
+        } else {
+            ensemble.insert(cbits, rho);
+        }
     }
 
     /// Returns the number of qubits represented by this density state.

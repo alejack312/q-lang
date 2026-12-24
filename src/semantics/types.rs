@@ -17,6 +17,7 @@ pub enum Type {
     Int,
     Float,
     Bool,
+    Bit,
     String,
     Graph,
     Hypergraph,
@@ -56,6 +57,7 @@ impl Type {
             TypeAnnotation::Int => Type::Int,
             TypeAnnotation::Float => Type::Float,
             TypeAnnotation::Bool => Type::Bool,
+            TypeAnnotation::Bit => Type::Bit,
             TypeAnnotation::String => Type::String,
             TypeAnnotation::Graph => Type::Graph,
             TypeAnnotation::Hypergraph => Type::Hypergraph,
@@ -130,6 +132,7 @@ impl fmt::Display for Type {
             Type::Int => write!(f, "Int"),
             Type::Float => write!(f, "Float"),
             Type::Bool => write!(f, "Bool"),
+            Type::Bit => write!(f, "Bit"),
             Type::String => write!(f, "String"),
             Type::Graph => write!(f, "Graph"),
             Type::Hypergraph => write!(f, "Hypergraph"),
@@ -151,6 +154,28 @@ impl fmt::Display for Type {
             Type::ChannelNamespace => write!(f, "Channel (namespace)"),
             Type::PovmNamespace => write!(f, "POVM (namespace)"),
             Type::Array(inner) => write!(f, "Array<{}>", inner),
+        }
+    }
+}
+
+/// Evaluation stage distinguishing compile-time constants from runtime measurement values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueStage {
+    /// Known statically at circuit compilation time (register sizes, loop bounds, angles).
+    Comptime,
+    /// Produced by mid-circuit quantum measurement and resolved only during execution.
+    Runtime,
+}
+
+impl ValueStage {
+    /// Combines two operand stages, yielding `Runtime` if either operand is `Runtime`.
+    ///
+    /// @param other Second operand's evaluation stage.
+    /// @return Combined `ValueStage`.
+    pub fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (ValueStage::Comptime, ValueStage::Comptime) => ValueStage::Comptime,
+            _ => ValueStage::Runtime,
         }
     }
 }
@@ -180,6 +205,8 @@ pub enum SemanticErrorKind {
     UseAfterMeasure,
     InvalidArguments,
     UnknownMethod,
+    StageMismatch,
+    BranchOwnershipMismatch,
 }
 
 /// Immutable diagnostic emitted by the static type and affine checker.

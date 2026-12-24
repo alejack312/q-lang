@@ -16,7 +16,9 @@ use crate::desugar::algorithms::{
 use crate::iqp::circuit::{emit_iqp_into, iqp_expectation_mc};
 use crate::iqp::hypergraph::Hypergraph;
 use crate::iqp::init::{default_iqp_seed, InitScheme};
-use crate::ir::circuit::{Amplitude, Circuit, Gate, QubitId, Readout, ReadoutKind};
+use crate::ir::circuit::{
+    Amplitude, CBitId, Circuit, ClassicalExpr, Gate, Op, QubitId, Readout, ReadoutKind,
+};
 use crate::ir::graph::Graph;
 use crate::mbqc::graph_state::emit_graph_state_into;
 use crate::qit::channel::{Povm, QuantumChannel};
@@ -33,6 +35,9 @@ use std::fmt;
 
 /// Maximum number of compile-time iterations permitted for a C-style `for` loop.
 const MAX_LOOP_ITERATIONS: usize = 100_000;
+
+/// Default safety iteration bound for runtime `while` feedback loops when `max:` is omitted.
+pub const DEFAULT_WHILE_MAX_ITERATIONS: usize = 64;
 
 /// Error raised when a statically typed program cannot be lowered to IR (e.g., negative register size).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +92,8 @@ enum CompileValue {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Bit(CBitId),
+    RuntimeBool(ClassicalExpr),
     String(String),
     Array(Vec<CompileValue>),
     Graph(Graph),
@@ -170,6 +177,10 @@ impl Lowerer {
             Statement::Let { name, value, .. } => {
                 let evaluated = self.lower_expr(value, Some(name))?;
                 self.define_value(name.clone(), evaluated);
+                Ok(None)
+            }
+            Statement::Assign { name, value, span } => {
+                self.lower_assign_statement(name, value, *span)?;
                 Ok(None)
             }
             Statement::Expression { expr, .. } => {
@@ -269,17 +280,116 @@ impl Lowerer {
                 else_branch,
                 span,
             } => {
-                let cond = self.expect_bool(condition, "if condition", *span)?;
-                let branch = if cond { then_branch } else { else_branch };
+                let cond_val = self.lower_expr(condition, None)?;
+                if let CompileValue::Bool(cond) = cond_val {
+                    let branch = if cond { then_branch } else { else_branch };
+                    self.push_scope();
+                    for inner in branch {
+                        if let Some(ret) = self.lower_statement(inner)? {
+                            self.pop_scope();
+                            return Ok(Some(ret));
+                        }
+                    }
+                    self.pop_scope();
+                    return Ok(None);
+                }
+
+                let classical_cond = Self::extract_runtime_condition(cond_val).ok_or_else(|| {
+                    LowerError::new("Expected Bool or runtime Bit expression for if condition", *span)
+                })?;
+
+                let then_start = self.circuit.get_ops().len();
                 self.push_scope();
-                for inner in branch {
-                    if let Some(ret) = self.lower_statement(inner)? {
+                for inner in then_branch {
+                    if self.lower_statement(inner)?.is_some() {
                         self.pop_scope();
-                        return Ok(Some(ret));
+                        return Err(LowerError::new(
+                            "Cannot execute 'return' inside a runtime classical 'if' branch",
+                            inner.get_span(),
+                        ));
                     }
                 }
                 self.pop_scope();
+                let then_ops = self.circuit.drain_ops_from(then_start);
+
+                let else_start = self.circuit.get_ops().len();
+                self.push_scope();
+                for inner in else_branch {
+                    if self.lower_statement(inner)?.is_some() {
+                        self.pop_scope();
+                        return Err(LowerError::new(
+                            "Cannot execute 'return' inside a runtime classical 'else' branch",
+                            inner.get_span(),
+                        ));
+                    }
+                }
+                self.pop_scope();
+                let else_ops = self.circuit.drain_ops_from(else_start);
+
+                self.circuit.push_op(Op::IfBit {
+                    condition: classical_cond,
+                    then_ops,
+                    else_ops,
+                });
                 Ok(None)
+            }
+            Statement::While {
+                condition,
+                max_iterations,
+                body,
+                span,
+            } => {
+                let max_iters = match max_iterations {
+                    Some(expr) => {
+                        let n = self.expect_usize(expr, "while max iterations", *span)?;
+                        if n == 0 {
+                            return Err(LowerError::new(
+                                "While loop max iterations must be at least 1",
+                                expr.get_span(),
+                            ));
+                        }
+                        n
+                    }
+                    None => DEFAULT_WHILE_MAX_ITERATIONS,
+                };
+
+                let cond_val = self.lower_expr(condition, None)?;
+                match cond_val {
+                    CompileValue::Bool(false) => Ok(None),
+                    CompileValue::Bool(true) => Err(LowerError::new(
+                        "While condition must reference a runtime Bit (use 'for' for compile-time loops)",
+                        condition.get_span(),
+                    )),
+                    other => {
+                        let classical_cond = Self::extract_runtime_condition(other).ok_or_else(|| {
+                            LowerError::new(
+                                "Expected runtime Bit or boolean condition for while loop",
+                                condition.get_span(),
+                            )
+                        })?;
+
+                        let body_start = self.circuit.get_ops().len();
+                        self.push_scope();
+                        for inner in body {
+                            if self.lower_statement(inner)?.is_some() {
+                                self.pop_scope();
+                                return Err(LowerError::new(
+                                    "Cannot execute 'return' inside a runtime 'while' loop",
+                                    inner.get_span(),
+                                ));
+                            }
+                        }
+                        self.pop_scope();
+                        let body_ops = self.circuit.drain_ops_from(body_start);
+
+                        self.circuit.push_op(Op::WhileBit {
+                            condition: classical_cond,
+                            max_iterations: max_iters,
+                            body: body_ops,
+                        });
+                        Ok(None)
+                    }
+                }
             }
         }
     }
@@ -369,11 +479,17 @@ impl Lowerer {
             (UnaryOp::Negate, CompileValue::Int(n)) => Ok(CompileValue::Int(-n)),
             (UnaryOp::Negate, CompileValue::Float(x)) => Ok(CompileValue::Float(-x)),
             (UnaryOp::Not, CompileValue::Bool(b)) => Ok(CompileValue::Bool(!b)),
+            (UnaryOp::Not, CompileValue::Bit(id)) => Ok(CompileValue::RuntimeBool(
+                ClassicalExpr::Not(Box::new(ClassicalExpr::Bit(id))),
+            )),
+            (UnaryOp::Not, CompileValue::RuntimeBool(expr)) => {
+                Ok(CompileValue::RuntimeBool(ClassicalExpr::Not(Box::new(expr))))
+            }
             _ => Err(LowerError::new("Invalid operand for unary operator", span)),
         }
     }
 
-    /// Constant-folds binary arithmetic, comparison, and boolean expressions.
+    /// Constant-folds binary arithmetic/comparison expressions or builds runtime `ClassicalExpr` trees.
     ///
     /// @param op Binary operator.
     /// @param left Left operand.
@@ -390,6 +506,71 @@ impl Lowerer {
         let lhs = self.lower_expr(left, None)?;
         let rhs = self.lower_expr(right, None)?;
         match (lhs, rhs) {
+            (CompileValue::Bit(id), CompileValue::Int(v))
+            | (CompileValue::Int(v), CompileValue::Bit(id)) => {
+                if v != 0 && v != 1 {
+                    return Err(LowerError::new(
+                        format!("Bit comparison expects 0 or 1, found {}", v),
+                        span,
+                    ));
+                }
+                let bit_val = v as u8;
+                match op {
+                    BinaryOp::Eq => Ok(CompileValue::RuntimeBool(ClassicalExpr::Eq(id, bit_val))),
+                    BinaryOp::Neq => Ok(CompileValue::RuntimeBool(ClassicalExpr::Not(Box::new(
+                        ClassicalExpr::Eq(id, bit_val),
+                    )))),
+                    _ => Err(LowerError::new("Unsupported binary operator on Bit", span)),
+                }
+            }
+            (CompileValue::Bit(a), CompileValue::Bit(b)) => match op {
+                BinaryOp::Eq => Ok(CompileValue::RuntimeBool(ClassicalExpr::Or(
+                    Box::new(ClassicalExpr::And(
+                        Box::new(ClassicalExpr::Eq(a, 1)),
+                        Box::new(ClassicalExpr::Eq(b, 1)),
+                    )),
+                    Box::new(ClassicalExpr::And(
+                        Box::new(ClassicalExpr::Eq(a, 0)),
+                        Box::new(ClassicalExpr::Eq(b, 0)),
+                    )),
+                ))),
+                BinaryOp::Neq => Ok(CompileValue::RuntimeBool(ClassicalExpr::Or(
+                    Box::new(ClassicalExpr::And(
+                        Box::new(ClassicalExpr::Eq(a, 1)),
+                        Box::new(ClassicalExpr::Eq(b, 0)),
+                    )),
+                    Box::new(ClassicalExpr::And(
+                        Box::new(ClassicalExpr::Eq(a, 0)),
+                        Box::new(ClassicalExpr::Eq(b, 1)),
+                    )),
+                ))),
+                BinaryOp::And => Ok(CompileValue::RuntimeBool(ClassicalExpr::And(
+                    Box::new(ClassicalExpr::Bit(a)),
+                    Box::new(ClassicalExpr::Bit(b)),
+                ))),
+                BinaryOp::Or => Ok(CompileValue::RuntimeBool(ClassicalExpr::Or(
+                    Box::new(ClassicalExpr::Bit(a)),
+                    Box::new(ClassicalExpr::Bit(b)),
+                ))),
+                _ => Err(LowerError::new("Unsupported binary operator on Bit", span)),
+            },
+            (CompileValue::RuntimeBool(a), CompileValue::RuntimeBool(b)) => {
+                Self::combine_runtime_bools(op, a, b, span)
+            }
+            (CompileValue::RuntimeBool(a), CompileValue::Bit(b)) => {
+                Self::combine_runtime_bools(op, a, ClassicalExpr::Bit(b), span)
+            }
+            (CompileValue::Bit(a), CompileValue::RuntimeBool(b)) => {
+                Self::combine_runtime_bools(op, ClassicalExpr::Bit(a), b, span)
+            }
+            (CompileValue::RuntimeBool(expr), CompileValue::Bool(flag))
+            | (CompileValue::Bool(flag), CompileValue::RuntimeBool(expr)) => {
+                Self::combine_runtime_and_const_bool(op, expr, flag, span)
+            }
+            (CompileValue::Bit(id), CompileValue::Bool(flag))
+            | (CompileValue::Bool(flag), CompileValue::Bit(id)) => {
+                Self::combine_runtime_and_const_bool(op, ClassicalExpr::Bit(id), flag, span)
+            }
             (CompileValue::Int(a), CompileValue::Int(b)) => match op {
                 BinaryOp::Add => Ok(CompileValue::Int(a + b)),
                 BinaryOp::Sub => Ok(CompileValue::Int(a - b)),
@@ -599,6 +780,17 @@ impl Lowerer {
                     .push_readout(Readout::new(name.clone(), qubits, ReadoutKind::Bitstring));
                 Ok(CompileValue::ReadoutRef(name))
             }
+            "measureBit" => {
+                let q = self.expect_qubit(arguments[0].get_value(), span)?;
+                let target = self.circuit.allocate_cbit();
+                self.circuit.push_op(Op::MeasureBit { qubit: q, target });
+                Ok(CompileValue::Bit(target))
+            }
+            "reset" => {
+                let q = self.expect_qubit(arguments[0].get_value(), span)?;
+                self.circuit.push_op(Op::Reset(q));
+                Ok(CompileValue::Void)
+            }
             "applyChannel" => {
                 let (label, channel) = self.expect_channel(arguments[0].get_value(), span)?;
                 let qubits = self.collect_target_qubits(&arguments[1..], span)?;
@@ -655,19 +847,7 @@ impl Lowerer {
 
         // If the caller bound the returned readout (`let bell = bellPair();`), adopt that label.
         if let (Some(target_name), CompileValue::ReadoutRef(old_name)) = (binding_hint, &returned) {
-            let mut updated: Vec<Readout> = self.circuit.get_readouts().to_vec();
-            if let Some(slot) = updated.iter_mut().rev().find(|r| r.get_name() == old_name) {
-                *slot = Readout::new(
-                    target_name.to_string(),
-                    slot.get_qubits().to_vec(),
-                    slot.get_kind().clone(),
-                );
-                self.circuit = Circuit::from_parts(
-                    self.circuit.get_name().to_string(),
-                    self.circuit.get_num_qubits(),
-                    self.circuit.get_gates().to_vec(),
-                    updated,
-                );
+            if self.circuit.rename_last_readout(old_name, target_name) {
                 return Ok(CompileValue::ReadoutRef(target_name.to_string()));
             }
         }
@@ -1354,6 +1534,20 @@ impl Lowerer {
                 let (label, povm) = self.expect_povm(arguments[0].get_value(), span)?;
                 self.emit_povm_readout(&label, &povm, reg.to_vec(), binding_hint, span)
             }
+            "measureBit" => {
+                let idx = self.expect_register_index(arguments[0].get_value(), reg.len(), span)?;
+                let target = self.circuit.allocate_cbit();
+                self.circuit.push_op(Op::MeasureBit {
+                    qubit: reg[idx],
+                    target,
+                });
+                Ok(CompileValue::Bit(target))
+            }
+            "reset" => {
+                let idx = self.expect_register_index(arguments[0].get_value(), reg.len(), span)?;
+                self.circuit.push_op(Op::Reset(reg[idx]));
+                Ok(CompileValue::Void)
+            }
             _ => Err(LowerError::new(
                 format!("Unknown QRegister method '{}'", method),
                 span,
@@ -1470,6 +1664,15 @@ impl Lowerer {
                     ReadoutKind::Bitstring,
                 ));
                 Ok(CompileValue::ReadoutRef(name))
+            }
+            "measureBit" => {
+                let target = self.circuit.allocate_cbit();
+                self.circuit.push_op(Op::MeasureBit { qubit, target });
+                Ok(CompileValue::Bit(target))
+            }
+            "reset" => {
+                self.circuit.push_op(Op::Reset(qubit));
+                Ok(CompileValue::Void)
             }
             "measurePovm" => {
                 let (label, povm) = self.expect_povm(arguments[0].get_value(), span)?;
@@ -2805,6 +3008,206 @@ impl Lowerer {
             edges.push((pair[0], pair[1]));
         }
         Ok(edges)
+    }
+
+    /// Lowers a classical `Bit` variable reassignment `name = expr;`, writing directly into the
+    /// variable's existing `CBitId` slot when the RHS is a `measureBit` call.
+    ///
+    /// @param name Existing `Bit` variable identifier.
+    /// @param value Right-hand side expression producing a `Bit`.
+    /// @param span Statement span.
+    /// @return `Ok(())` or `Err(LowerError)`.
+    fn lower_assign_statement(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        span: Span,
+    ) -> Result<(), LowerError> {
+        let target_cbit = match self.lookup_value(name) {
+            Some(CompileValue::Bit(id)) => *id,
+            Some(_) => {
+                return Err(LowerError::new(
+                    format!("Cannot reassign non-Bit variable '{}'", name),
+                    span,
+                ));
+            }
+            None => {
+                return Err(LowerError::new(
+                    format!("Undefined identifier '{}' in assignment", name),
+                    span,
+                ));
+            }
+        };
+
+        // Direct in-place measurement into `target_cbit` so `while` loops overwrite the same slot.
+        match value {
+            Expr::Call {
+                callee,
+                arguments,
+                span: call_span,
+            } if callee == "measureBit" && arguments.len() == 1 => {
+                let qubit = self.expect_qubit(arguments[0].get_value(), *call_span)?;
+                self.circuit.push_op(Op::MeasureBit {
+                    qubit,
+                    target: target_cbit,
+                });
+                return Ok(());
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                arguments,
+                span: call_span,
+            } if method == "measureBit" => {
+                let recv_val = self.lower_expr(receiver, None)?;
+                match recv_val {
+                    CompileValue::Qubit(qubit) => {
+                        self.circuit.push_op(Op::MeasureBit {
+                            qubit,
+                            target: target_cbit,
+                        });
+                        return Ok(());
+                    }
+                    CompileValue::QRegister(reg) if arguments.len() == 1 => {
+                        let idx = self.expect_register_index(
+                            arguments[0].get_value(),
+                            reg.len(),
+                            *call_span,
+                        )?;
+                        self.circuit.push_op(Op::MeasureBit {
+                            qubit: reg[idx],
+                            target: target_cbit,
+                        });
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
+        let evaluated = self.lower_expr(value, None)?;
+        match evaluated {
+            CompileValue::Bit(new_id) => {
+                self.assign_value(name, CompileValue::Bit(new_id));
+                Ok(())
+            }
+            _ => Err(LowerError::new(
+                format!("Expected Bit value when assigning to '{}'", name),
+                span,
+            )),
+        }
+    }
+
+    /// Converts a `CompileValue::Bit` or `CompileValue::RuntimeBool` into a `ClassicalExpr`.
+    ///
+    /// @param value Evaluated condition value.
+    /// @return `Some(ClassicalExpr)` if runtime classical, or `None`.
+    fn extract_runtime_condition(value: CompileValue) -> Option<ClassicalExpr> {
+        match value {
+            CompileValue::Bit(id) => Some(ClassicalExpr::Bit(id)),
+            CompileValue::RuntimeBool(expr) => Some(expr),
+            _ => None,
+        }
+    }
+
+    /// Combines two runtime `ClassicalExpr` values using a boolean operator (`&&`, `||`, `==`, `!=`).
+    ///
+    /// @param op Binary boolean operator.
+    /// @param lhs Left runtime expression.
+    /// @param rhs Right runtime expression.
+    /// @param span Source span.
+    /// @return Combined `CompileValue::RuntimeBool` or `Err(LowerError)`.
+    fn combine_runtime_bools(
+        op: BinaryOp,
+        lhs: ClassicalExpr,
+        rhs: ClassicalExpr,
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let expr = match op {
+            BinaryOp::And => ClassicalExpr::And(Box::new(lhs), Box::new(rhs)),
+            BinaryOp::Or => ClassicalExpr::Or(Box::new(lhs), Box::new(rhs)),
+            BinaryOp::Eq => ClassicalExpr::Or(
+                Box::new(ClassicalExpr::And(
+                    Box::new(lhs.clone()),
+                    Box::new(rhs.clone()),
+                )),
+                Box::new(ClassicalExpr::And(
+                    Box::new(ClassicalExpr::Not(Box::new(lhs))),
+                    Box::new(ClassicalExpr::Not(Box::new(rhs))),
+                )),
+            ),
+            BinaryOp::Neq => ClassicalExpr::Or(
+                Box::new(ClassicalExpr::And(
+                    Box::new(lhs.clone()),
+                    Box::new(ClassicalExpr::Not(Box::new(rhs.clone()))),
+                )),
+                Box::new(ClassicalExpr::And(
+                    Box::new(ClassicalExpr::Not(Box::new(lhs))),
+                    Box::new(rhs),
+                )),
+            ),
+            _ => {
+                return Err(LowerError::new(
+                    "Unsupported binary operator on runtime boolean expression",
+                    span,
+                ));
+            }
+        };
+        Ok(CompileValue::RuntimeBool(expr))
+    }
+
+    /// Combines a runtime `ClassicalExpr` with a compile-time `bool` constant.
+    ///
+    /// @param op Binary boolean operator.
+    /// @param expr Runtime boolean expression.
+    /// @param flag Compile-time boolean constant.
+    /// @param span Source span.
+    /// @return Simplified `CompileValue` or `Err(LowerError)`.
+    fn combine_runtime_and_const_bool(
+        op: BinaryOp,
+        expr: ClassicalExpr,
+        flag: bool,
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        match op {
+            BinaryOp::And => {
+                if flag {
+                    Ok(CompileValue::RuntimeBool(expr))
+                } else {
+                    Ok(CompileValue::Bool(false))
+                }
+            }
+            BinaryOp::Or => {
+                if flag {
+                    Ok(CompileValue::Bool(true))
+                } else {
+                    Ok(CompileValue::RuntimeBool(expr))
+                }
+            }
+            BinaryOp::Eq => {
+                if flag {
+                    Ok(CompileValue::RuntimeBool(expr))
+                } else {
+                    Ok(CompileValue::RuntimeBool(ClassicalExpr::Not(Box::new(
+                        expr,
+                    ))))
+                }
+            }
+            BinaryOp::Neq => {
+                if flag {
+                    Ok(CompileValue::RuntimeBool(ClassicalExpr::Not(Box::new(
+                        expr,
+                    ))))
+                } else {
+                    Ok(CompileValue::RuntimeBool(expr))
+                }
+            }
+            _ => Err(LowerError::new(
+                "Unsupported binary operator on runtime boolean expression",
+                span,
+            )),
+        }
     }
 
     /// Pushes a nested lexical environment frame.

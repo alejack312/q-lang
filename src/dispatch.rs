@@ -90,6 +90,12 @@ pub fn format_human_report(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("=== q-lang run: {} ===\n", name));
+    let mode_label = match (report.is_dynamic(), report.is_noisy()) {
+        (true, true) => "dynamic-noisy",
+        (true, false) => "dynamic-instrument",
+        (false, true) => "density-matrix",
+        (false, false) => "statevector",
+    };
     out.push_str(&format!(
         "Qubits: {} | Gates: {} -> {} | Depth: {} -> {} | Shots: {} | Trace/Norm^2: {:.9} | Mode: {} | Purity: {:.6}\n",
         report.get_num_qubits(),
@@ -99,7 +105,7 @@ pub fn format_human_report(
         opt.get_depth_after(),
         report.get_shots(),
         report.get_norm_squared(),
-        if report.is_noisy() { "density-matrix" } else { "statevector" },
+        mode_label,
         report.get_purity()
     ));
     if let Some(entropy) = report.get_von_neumann_entropy() {

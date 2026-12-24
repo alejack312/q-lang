@@ -42,6 +42,93 @@ impl fmt::Display for QubitId {
     }
 }
 
+/// Zero-based index identifying a classical runtime bit slot inside a dynamic `Circuit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CBitId(usize);
+
+impl CBitId {
+    /// Constructs a `CBitId` from a zero-based index.
+    ///
+    /// @param index Zero-based classical bit slot index.
+    /// @return Immutable `CBitId`.
+    pub fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Returns the underlying zero-based classical bit slot index.
+    ///
+    /// @return Classical bit slot index.
+    pub fn get_index(self) -> usize {
+        self.0
+    }
+}
+
+impl fmt::Display for CBitId {
+    /// Formats a classical bit identifier as `c[index]`.
+    ///
+    /// @param f Formatter sink.
+    /// @return Formatting result.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "c[{}]", self.0)
+    }
+}
+
+/// Runtime classical boolean expression evaluated over mid-circuit measurement bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClassicalExpr {
+    /// True iff classical bit `c[id]` equals `1`.
+    Bit(CBitId),
+    /// True iff classical bit `c[id]` equals `value` (`0` or `1`).
+    Eq(CBitId, u8),
+    /// Logical negation `!inner`.
+    Not(Box<ClassicalExpr>),
+    /// Logical conjunction `lhs && rhs`.
+    And(Box<ClassicalExpr>, Box<ClassicalExpr>),
+    /// Logical disjunction `lhs || rhs`.
+    Or(Box<ClassicalExpr>, Box<ClassicalExpr>),
+}
+
+impl ClassicalExpr {
+    /// Evaluates this classical predicate against concrete classical bit values.
+    ///
+    /// @param cbits Slice of measured bit values (`0` or `1`) indexed by `CBitId`.
+    /// @return Boolean truth value of the predicate.
+    pub fn evaluate(&self, cbits: &[u8]) -> bool {
+        match self {
+            ClassicalExpr::Bit(id) => cbits.get(id.get_index()).copied().unwrap_or(0) != 0,
+            ClassicalExpr::Eq(id, expected) => {
+                cbits.get(id.get_index()).copied().unwrap_or(0) == *expected
+            }
+            ClassicalExpr::Not(inner) => !inner.evaluate(cbits),
+            ClassicalExpr::And(lhs, rhs) => lhs.evaluate(cbits) && rhs.evaluate(cbits),
+            ClassicalExpr::Or(lhs, rhs) => lhs.evaluate(cbits) || rhs.evaluate(cbits),
+        }
+    }
+}
+
+/// Structured Core Quantum IR operation supporting both static gates and dynamic feedback.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    /// Unitary gate, synthesized block, or open-system channel instruction.
+    Gate(Gate),
+    /// Mid-circuit computational-basis measurement writing outcome into classical bit `target`.
+    MeasureBit { qubit: QubitId, target: CBitId },
+    /// Active mid-circuit reset returning `qubit` to $|0\rangle$.
+    Reset(QubitId),
+    /// Runtime classical conditional branch conditioned on measured `CBitId` values.
+    IfBit {
+        condition: ClassicalExpr,
+        then_ops: Vec<Op>,
+        else_ops: Vec<Op>,
+    },
+    /// Bounded runtime classical feedback loop (repeat-until-success).
+    WhileBit {
+        condition: ClassicalExpr,
+        max_iterations: usize,
+        body: Vec<Op>,
+    },
+}
+
 /// Complex amplitude pair `(re, im)` stored in IR unitary blocks and state preparations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Amplitude {
@@ -265,6 +352,8 @@ impl Readout {
 pub struct Circuit {
     name: String,
     num_qubits: usize,
+    num_cbits: usize,
+    ops: Vec<Op>,
     gates: Vec<Gate>,
     readouts: Vec<Readout>,
 }
@@ -273,17 +362,19 @@ impl Circuit {
     /// Constructs a new empty `Circuit`.
     ///
     /// @param name Logical circuit or program name.
-    /// @return Empty `Circuit` with zero allocated qubits.
+    /// @return Empty `Circuit` with zero allocated qubits and classical bits.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             num_qubits: 0,
+            num_cbits: 0,
+            ops: Vec::new(),
             gates: Vec::new(),
             readouts: Vec::new(),
         }
     }
 
-    /// Constructs a `Circuit` from explicit components (used by optimization passes).
+    /// Constructs a static `Circuit` from explicit gate components (backward-compatible helper).
     ///
     /// @param name Logical circuit name.
     /// @param num_qubits Total allocated qubit count.
@@ -296,9 +387,39 @@ impl Circuit {
         gates: Vec<Gate>,
         readouts: Vec<Readout>,
     ) -> Self {
+        let ops: Vec<Op> = gates.iter().cloned().map(Op::Gate).collect();
         Self {
             name: name.into(),
             num_qubits,
+            num_cbits: 0,
+            ops,
+            gates,
+            readouts,
+        }
+    }
+
+    /// Constructs a `Circuit` from structured `Op` instructions (supporting dynamic feedback).
+    ///
+    /// @param name Logical circuit name.
+    /// @param num_qubits Total allocated qubit count.
+    /// @param num_cbits Total allocated classical bit count.
+    /// @param ops Ordered structured `Op` sequence.
+    /// @param readouts Declared terminal measurement readouts.
+    /// @return Constructed `Circuit`.
+    pub fn from_ops(
+        name: impl Into<String>,
+        num_qubits: usize,
+        num_cbits: usize,
+        ops: Vec<Op>,
+        readouts: Vec<Readout>,
+    ) -> Self {
+        let mut gates = Vec::new();
+        collect_gates_from_ops(&ops, &mut gates);
+        Self {
+            name: name.into(),
+            num_qubits,
+            num_cbits,
+            ops,
             gates,
             readouts,
         }
@@ -321,11 +442,40 @@ impl Circuit {
         (0..count).map(|_| self.allocate_qubit()).collect()
     }
 
+    /// Allocates one fresh classical runtime bit initialized to `0` and returns its `CBitId`.
+    ///
+    /// @return Newly allocated `CBitId`.
+    pub fn allocate_cbit(&mut self) -> CBitId {
+        let id = CBitId::new(self.num_cbits);
+        self.num_cbits += 1;
+        id
+    }
+
     /// Appends a single `Gate` to the circuit.
     ///
     /// @param gate Quantum gate instruction to emit.
     pub fn push_gate(&mut self, gate: Gate) {
+        self.ops.push(Op::Gate(gate.clone()));
         self.gates.push(gate);
+    }
+
+    /// Appends a structured `Op` instruction (gate, measurement, reset, or control-flow) to the circuit.
+    ///
+    /// @param op Structured IR operation to emit.
+    pub fn push_op(&mut self, op: Op) {
+        collect_gates_from_op(&op, &mut self.gates);
+        self.ops.push(op);
+    }
+
+    /// Drains all operations emitted at or after `start_index`, keeping the flat `gates` view synchronized.
+    ///
+    /// @param start_index Starting index in `self.ops`.
+    /// @return Drained `Vec<Op>`.
+    pub fn drain_ops_from(&mut self, start_index: usize) -> Vec<Op> {
+        let drained: Vec<Op> = self.ops.drain(start_index..).collect();
+        self.gates.clear();
+        collect_gates_from_ops(&self.ops, &mut self.gates);
+        drained
     }
 
     /// Registers a named measurement readout on a subset of allocated qubits.
@@ -333,6 +483,29 @@ impl Circuit {
     /// @param readout Measurement descriptor.
     pub fn push_readout(&mut self, readout: Readout) {
         self.readouts.push(readout);
+    }
+
+    /// Renames the most recently added readout matching `old_name` to `new_name`.
+    ///
+    /// @param old_name Existing readout label.
+    /// @param new_name Replacement readout label.
+    /// @return `true` if a matching readout was renamed, `false` otherwise.
+    pub fn rename_last_readout(&mut self, old_name: &str, new_name: &str) -> bool {
+        if let Some(slot) = self
+            .readouts
+            .iter_mut()
+            .rev()
+            .find(|r| r.get_name() == old_name)
+        {
+            *slot = Readout::new(
+                new_name.to_string(),
+                slot.get_qubits().to_vec(),
+                slot.get_kind().clone(),
+            );
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the circuit name.
@@ -349,11 +522,37 @@ impl Circuit {
         self.num_qubits
     }
 
-    /// Returns an immutable slice of all gates in execution order.
+    /// Returns the total number of allocated classical runtime bits.
+    ///
+    /// @return Classical bit count.
+    pub fn get_num_cbits(&self) -> usize {
+        self.num_cbits
+    }
+
+    /// Returns an immutable slice of all structured operations in execution order.
+    ///
+    /// @return Slice of `Op`.
+    pub fn get_ops(&self) -> &[Op] {
+        &self.ops
+    }
+
+    /// Returns an immutable slice of all gates (exact flat sequence for static circuits,
+    /// or flattened gate inventory across blocks for dynamic circuits).
     ///
     /// @return Slice of `Gate`.
     pub fn get_gates(&self) -> &[Gate] {
         &self.gates
+    }
+
+    /// Returns the flat gate sequence if this circuit is purely static, or `None` if dynamic.
+    ///
+    /// @return `Some(Vec<Gate>)` for static circuits, `None` for circuits with mid-circuit control flow.
+    pub fn flatten_static_gates(&self) -> Option<Vec<Gate>> {
+        if self.is_dynamic() {
+            None
+        } else {
+            Some(self.gates.clone())
+        }
     }
 
     /// Returns an immutable slice of all registered measurement readouts.
@@ -361,6 +560,13 @@ impl Circuit {
     /// @return Slice of `Readout`.
     pub fn get_readouts(&self) -> &[Readout] {
         &self.readouts
+    }
+
+    /// Returns `true` if this circuit contains any mid-circuit measurement, reset, or runtime classical control flow.
+    ///
+    /// @return `true` for dynamic circuits, `false` for static circuits.
+    pub fn is_dynamic(&self) -> bool {
+        self.num_cbits > 0 || ops_contain_dynamic(&self.ops)
     }
 
     /// Returns `true` if this circuit contains any open-system (non-unitary) instruction
@@ -373,27 +579,104 @@ impl Circuit {
             .any(|g| matches!(g, Gate::Channel { .. } | Gate::DensityPrep { .. }))
     }
 
-    /// Computes the circuit depth (longest dependency chain over qubits).
+    /// Computes the circuit depth (longest dependency chain over qubits, branching conservatively over `IfBit`).
     ///
-    /// @return Circuit depth in gate layers.
+    /// @return Circuit depth in instruction layers.
     pub fn compute_depth(&self) -> usize {
         let mut layer = vec![0usize; self.num_qubits];
-        let mut max_depth = 0usize;
-        for gate in &self.gates {
-            let qubits = gate.get_qubits();
-            let start_layer = qubits
-                .iter()
-                .map(|q| layer[q.get_index()])
-                .max()
-                .unwrap_or(0);
-            let next_layer = start_layer + 1;
-            for q in qubits {
-                layer[q.get_index()] = next_layer;
+        compute_ops_depth(&self.ops, &mut layer)
+    }
+}
+
+/// Recursively collects all `Gate` instructions from a slice of `Op`s into `out`.
+///
+/// @param ops Slice of structured operations.
+/// @param out Output gate accumulator.
+fn collect_gates_from_ops(ops: &[Op], out: &mut Vec<Gate>) {
+    for op in ops {
+        collect_gates_from_op(op, out);
+    }
+}
+
+/// Recursively collects all `Gate` instructions from a single `Op` into `out`.
+///
+/// @param op Structured operation.
+/// @param out Output gate accumulator.
+fn collect_gates_from_op(op: &Op, out: &mut Vec<Gate>) {
+    match op {
+        Op::Gate(g) => out.push(g.clone()),
+        Op::MeasureBit { .. } | Op::Reset(_) => {}
+        Op::IfBit {
+            then_ops, else_ops, ..
+        } => {
+            collect_gates_from_ops(then_ops, out);
+            collect_gates_from_ops(else_ops, out);
+        }
+        Op::WhileBit { body, .. } => {
+            collect_gates_from_ops(body, out);
+        }
+    }
+}
+
+/// Tests whether an `Op` slice contains any dynamic mid-circuit instruction.
+///
+/// @param ops Slice of structured operations.
+/// @return `true` if any `MeasureBit`, `Reset`, `IfBit`, or `WhileBit` is present.
+fn ops_contain_dynamic(ops: &[Op]) -> bool {
+    ops.iter().any(|op| !matches!(op, Op::Gate(_)))
+}
+
+/// Computes worst-case circuit depth recursively over `ops`, updating per-qubit layer watermarks.
+///
+/// @param ops Slice of structured operations.
+/// @param layer Mutable per-qubit layer depth array.
+/// @return Maximum depth reached across all qubits.
+fn compute_ops_depth(ops: &[Op], layer: &mut [usize]) -> usize {
+    let mut max_depth = layer.iter().copied().max().unwrap_or(0);
+    for op in ops {
+        match op {
+            Op::Gate(gate) => {
+                let qubits = gate.get_qubits();
+                let start_layer = qubits
+                    .iter()
+                    .map(|q| layer[q.get_index()])
+                    .max()
+                    .unwrap_or(0);
+                let next_layer = start_layer + 1;
+                for q in qubits {
+                    layer[q.get_index()] = next_layer;
+                }
+                if next_layer > max_depth {
+                    max_depth = next_layer;
+                }
             }
-            if next_layer > max_depth {
-                max_depth = next_layer;
+            Op::MeasureBit { qubit, .. } | Op::Reset(qubit) => {
+                let next_layer = layer[qubit.get_index()] + 1;
+                layer[qubit.get_index()] = next_layer;
+                if next_layer > max_depth {
+                    max_depth = next_layer;
+                }
+            }
+            Op::IfBit {
+                then_ops, else_ops, ..
+            } => {
+                let mut then_layer = layer.to_vec();
+                let mut else_layer = layer.to_vec();
+                let then_max = compute_ops_depth(then_ops, &mut then_layer);
+                let else_max = compute_ops_depth(else_ops, &mut else_layer);
+                for (dst, (t, e)) in layer
+                    .iter_mut()
+                    .zip(then_layer.iter().zip(else_layer.iter()))
+                {
+                    *dst = (*t).max(*e);
+                }
+                max_depth = max_depth.max(then_max).max(else_max);
+            }
+            Op::WhileBit { body, .. } => {
+                let body_max = compute_ops_depth(body, layer);
+                max_depth = max_depth.max(body_max);
             }
         }
-        max_depth
     }
+    max_depth
 }
