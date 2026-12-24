@@ -700,3 +700,15 @@ export {
   type NoisyChannelOptions,
   type NoisyChannelOutcome,
 } from "./qecc.ts";
+
+export {
+  compareSqlVsHeisenberg,
+  evaluateBlochQfim,
+  runPhaseInference,
+  type BlochQfimOptions,
+  type BlochQfimOutcome,
+  type MetrologyScalingOptions,
+  type MetrologyScalingOutcome,
+  type PhaseInferenceOptions,
+  type PhaseInferenceOutcome,
+} from "./metrology.ts";

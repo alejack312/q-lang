@@ -28,8 +28,12 @@ use q_lang::mbqc::graph_state::{
     build_graph_state_circuit, stabilizer_generators, verify_graph_state_stabilizers, PauliOp,
 };
 use q_lang::mbqc::simulator::verify_strong_determinism;
+use q_lang::metrology::fisher::{
+    compare_sql_vs_heisenberg, quantum_fisher_information_matrix, run_phase_estimation_inference,
+};
 use q_lang::qecc::stabilizer::{CodeFamily, NoiseModel, StabilizerCode};
 use q_lang::qit::channel::{Povm, QuantumChannel};
+use q_lang::qit::matrix::Matrix;
 use q_lang::qit::state::DensityMatrix;
 use q_lang::simulator::complex::Complex;
 use q_lang::simulator::sampler::{SimulationReport, DEFAULT_SEED};
@@ -65,6 +69,7 @@ fn main() {
         "alg" => handle_alg(&args[1..]),
         "crypto" => handle_crypto(&args[1..]),
         "qecc" => handle_qecc(&args[1..]),
+        "metrology" => handle_metrology(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -92,7 +97,8 @@ fn print_usage() {
          \tqlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]\n\
          \tqlang alg <maxcut|adiabatic-grover|bv|shor> [flags]\n\
          \tqlang crypto <teleport|superdense|bb84|key-rate|cq-secrecy> [flags]\n\
-         \tqlang qecc <inspect|recover|discretize|noise> [flags]"
+         \tqlang qecc <inspect|recover|discretize|noise> [flags]\n\
+         \tqlang metrology <scaling|infer|qfim> [flags]"
     );
 }
 
@@ -1320,6 +1326,119 @@ fn handle_qecc_noise(args: &[String]) -> Result<(), String> {
         report.get_logical_error_rate(),
         report.get_unencoded_fidelity(),
         report.has_qecc_advantage()
+    );
+    Ok(())
+}
+
+/// Dispatches `qlang metrology` subcommands for SQL vs. Heisenberg scaling, phase inference, and QFIM.
+///
+/// @param args Arguments following `metrology`.
+/// @return `Ok(())` or `Err(String)`.
+fn handle_metrology(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: qlang metrology <scaling|infer|qfim> [flags]".to_string());
+    }
+    match args[0].as_str() {
+        "scaling" => handle_metrology_scaling(&args[1..]),
+        "infer" => handle_metrology_infer(&args[1..]),
+        "qfim" => handle_metrology_qfim(&args[1..]),
+        other => Err(format!("Unknown metrology subcommand '{}'", other)),
+    }
+}
+
+/// Evaluates SQL (separable) vs. Heisenberg (GHZ) QFI and QCRB under optional dephasing noise.
+///
+/// @param args Flags `--qubits <n>` and optional `--dephasing <lambda>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_metrology_scaling(args: &[String]) -> Result<(), String> {
+    let qubits = get_flag_usize(args, "--qubits")?.unwrap_or(4);
+    let dephasing = get_flag_f64(args, "--dephasing")?.unwrap_or(0.0);
+    let rep = compare_sql_vs_heisenberg(qubits, dephasing)?;
+    println!(
+        "{{\"numQubits\":{},\"dephasingLambda\":{:.8},\"sqlQfi\":{:.10},\"ghzQfi\":{:.10},\"sqlQcrbStd\":{:.10},\"ghzQcrbStd\":{:.10},\"quantumAdvantageRatio\":{:.10}}}",
+        rep.get_num_qubits(),
+        rep.get_dephasing_lambda(),
+        rep.get_sql_qfi(),
+        rep.get_ghz_qfi(),
+        rep.get_sql_qcrb_std(),
+        rep.get_ghz_qcrb_std(),
+        rep.get_quantum_advantage_ratio()
+    );
+    Ok(())
+}
+
+/// Runs Frequentist MLE and Bayesian posterior phase estimation with QCRB comparison.
+///
+/// @param args Flags `--phase <phi>`, `--qubits <n>`, `--reps <mu>`, optional `--seed <s>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_metrology_infer(args: &[String]) -> Result<(), String> {
+    let phase = get_flag_f64(args, "--phase")?.unwrap_or(0.5);
+    let qubits = get_flag_usize(args, "--qubits")?.unwrap_or(1);
+    let reps = get_flag_usize(args, "--reps")?.unwrap_or(1000);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+    let rep = run_phase_estimation_inference(phase, qubits, reps, seed)?;
+    println!(
+        "{{\"truePhase\":{:.10},\"numQubits\":{},\"repetitions\":{},\"plusCounts\":{},\"mleEstimate\":{:.10},\"bayesianMean\":{:.10},\"bayesianStd\":{:.10},\"classicalFisherInfo\":{:.10},\"quantumFisherInfo\":{:.10},\"qcrbStd\":{:.10}}}",
+        rep.get_true_phase(),
+        rep.get_num_qubits(),
+        rep.get_repetitions(),
+        rep.get_plus_counts(),
+        rep.get_mle_estimate(),
+        rep.get_bayesian_mean(),
+        rep.get_bayesian_std(),
+        rep.get_classical_fisher_info(),
+        rep.get_quantum_fisher_info(),
+        rep.get_qcrb_std()
+    );
+    Ok(())
+}
+
+/// Evaluates the 2x2 multi-parameter QFIM for Bloch angles $(\theta, \phi)$ on a pure or depolarized qubit.
+///
+/// For pure state $|\psi(\theta,\phi)\rangle = \cos(\theta/2)|0\rangle + e^{i\phi}\sin(\theta/2)|1\rangle$,
+/// exact QFIM is $\operatorname{diag}(1, \sin^2\theta)$; depolarizing by $p$ scales QFIM by $(1 - 4p/3)^2$.
+///
+/// @param args Optional flags `--theta <rad>` (default `pi/2`) and `--noise <p>` (default `0.0`).
+/// @return `Ok(())` printing JSON QFIM matrix to stdout, or `Err(String)`.
+fn handle_metrology_qfim(args: &[String]) -> Result<(), String> {
+    let theta = get_flag_f64(args, "--theta")?.unwrap_or(std::f64::consts::FRAC_PI_2);
+    let noise = get_flag_f64(args, "--noise")?.unwrap_or(0.0);
+    let (sin_h, cos_h) = (theta / 2.0).sin_cos();
+    let pure = DensityMatrix::from_ket(&[Complex::new(cos_h, 0.0), Complex::new(sin_h, 0.0)])?;
+    let channel = QuantumChannel::depolarizing(noise)?;
+    let state = channel.apply(&pure)?;
+
+    // Derivatives via generators G_theta = Y/2 and G_phi = |1><1| (commuting with depolarizing channel).
+    let gy_half = Matrix::from_entries(
+        2,
+        2,
+        vec![
+            Complex::ZERO,
+            Complex::new(0.0, -0.5),
+            Complex::new(0.0, 0.5),
+            Complex::ZERO,
+        ],
+    )?;
+    let g_phi = Matrix::from_entries(
+        2,
+        2,
+        vec![Complex::ZERO, Complex::ZERO, Complex::ZERO, Complex::ONE],
+    )?;
+    let d_theta = gy_half
+        .mul(state.get_matrix())?
+        .sub(&state.get_matrix().mul(&gy_half)?)?
+        .scale(Complex::new(0.0, -1.0));
+    let d_phi = g_phi
+        .mul(state.get_matrix())?
+        .sub(&state.get_matrix().mul(&g_phi)?)?
+        .scale(Complex::new(0.0, -1.0));
+
+    let qfim = quantum_fisher_information_matrix(&state, &[d_theta, d_phi])?;
+    let det = qfim[0][0] * qfim[1][1] - qfim[0][1] * qfim[1][0];
+    let is_sym = (qfim[0][1] - qfim[1][0]).abs() < 1e-12;
+    println!(
+        "{{\"theta\":{:.10},\"noise\":{:.8},\"qfim\":[[{:.10},{:.10}],[{:.10},{:.10}]],\"determinant\":{:.10},\"isSymmetric\":{}}}",
+        theta, noise, qfim[0][0], qfim[0][1], qfim[1][0], qfim[1][1], det, is_sym
     );
     Ok(())
 }

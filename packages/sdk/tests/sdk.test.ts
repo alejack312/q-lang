@@ -15,7 +15,9 @@ import {
   analyzeCqSecrecy,
   bb84KeyRates,
   checkSource,
+  compareSqlVsHeisenberg,
   DensityMatrix,
+  evaluateBlochQfim,
   Graph,
   MbqcPattern,
   QuantumChannel,
@@ -23,6 +25,7 @@ import {
   quantumSpace,
   runAdiabaticGrover,
   runBb84,
+  runPhaseInference,
   runShorFactor,
   runSuperdenseCoding,
   runTeleportation,
@@ -331,4 +334,28 @@ test("StabilizerCode discretizes continuous rotations and achieves noisy-channel
     seed: 42,
   });
   assert.equal(depolNoise.hasQeccAdvantage, true);
+});
+
+test("compareSqlVsHeisenberg reproduces SQL=n, Heisenberg=n^2, and dephasing monotonicity", () => {
+  const ideal = compareSqlVsHeisenberg({ numQubits: 5, dephasingLambda: 0 });
+  assert.ok(Math.abs(ideal.sqlQfi - 5) < 1e-8);
+  assert.ok(Math.abs(ideal.ghzQfi - 25) < 1e-8);
+  assert.ok(Math.abs(ideal.quantumAdvantageRatio - 5) < 1e-8);
+
+  const noisy = compareSqlVsHeisenberg({ numQubits: 3, dephasingLambda: 0.2 });
+  assert.ok(noisy.ghzQfi < 9);
+  assert.ok(Math.abs(noisy.ghzQfi - 9 * Math.pow(0.8, 3)) < 1e-6);
+});
+
+test("evaluateBlochQfim and runPhaseInference match multi-parameter QFIM and Heisenberg QCRB", () => {
+  const qfim = evaluateBlochQfim({ theta: Math.PI / 3, noise: 0 });
+  assert.equal(qfim.isSymmetric, true);
+  assert.ok(Math.abs(qfim.qfim[0][0] - 1.0) < 1e-8);
+  assert.ok(Math.abs(qfim.qfim[1][1] - 0.75) < 1e-8);
+
+  const inf = runPhaseInference({ truePhase: 0.3, numQubits: 4, repetitions: 2000, seed: 42 });
+  assert.ok(Math.abs(inf.classicalFisherInfo - 16) < 1e-8);
+  assert.ok(Math.abs(inf.quantumFisherInfo - 16) < 1e-8);
+  assert.ok(Math.abs(inf.mleEstimate - 0.3) < 0.03);
+  assert.ok(Math.abs(inf.bayesianMean - 0.3) < 0.03);
 });
