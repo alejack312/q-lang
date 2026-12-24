@@ -27,6 +27,8 @@ fn main() {
         "run" => handle_run(&args[1..]),
         "qasm" => handle_file_or_code_subcommand("qasm", &args[1..]),
         "verify" => handle_file_or_code_subcommand("verify", &args[1..]),
+        "transpile" => handle_file_or_code_subcommand("transpile", &args[1..]),
+        "resources" => handle_file_or_code_subcommand("resources", &args[1..]),
         "emit-ts" => handle_emit_ts(&args[1..]),
         _ => dispatch_command(&args).map(|out| {
             println!("{}", out);
@@ -50,6 +52,8 @@ fn print_usage() {
          \tqlang qasm <file.ql | --code \"...\">\n\
          \tqlang emit-ts <file.ql> [--out <file.ts>]\n\
          \tqlang verify <file.ql | --code \"...\"> [--json]\n\
+         \tqlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--qasm]\n\
+         \tqlang resources <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all]\n\
          \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\
          \tqlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]\n\
          \tqlang alg <maxcut|adiabatic-grover|bv|shor> [flags]\n\
@@ -86,7 +90,9 @@ fn handle_file_or_code_subcommand(subcommand: &str, args: &[String]) -> Result<(
         forwarded.extend_from_slice(&args[1..]);
     }
     let output = dispatch_command(&forwarded)?;
-    if subcommand == "qasm" {
+    let raw_qasm = subcommand == "qasm"
+        || (subcommand == "transpile" && forwarded.iter().any(|a| a == "--qasm"));
+    if raw_qasm {
         print!("{}", output);
     } else {
         println!("{}", output);
