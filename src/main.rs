@@ -11,8 +11,11 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends q_lang, std::env, std::fs, std::path::Path, std::process
 
+use q_lang::algorithms::adiabatic::{run_adiabatic_grover, run_adiabatic_maxcut};
+use q_lang::algorithms::bernstein_vazirani::{synthesize_bernstein_vazirani, OracleMode};
+use q_lang::algorithms::shor::run_shor_order_finding;
 use q_lang::codegen::qasm::emit_openqasm3;
-use q_lang::ir::circuit::ReadoutKind;
+use q_lang::ir::circuit::{Circuit, ReadoutKind};
 use q_lang::ir::graph::Graph;
 use q_lang::mbqc::blind::{run_ubqc_protocol1, run_vubqc_verification};
 use q_lang::mbqc::calculus::{OpenGraph, Pattern};
@@ -53,6 +56,7 @@ fn main() {
         "verify" => handle_verify(&args[1..]),
         "qit" => handle_qit(&args[1..]),
         "mbqc" => handle_mbqc(&args[1..]),
+        "alg" => handle_alg(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -77,7 +81,8 @@ fn print_usage() {
          \tqlang emit-ts <file.ql> [--out <file.ts>]\n\
          \tqlang verify <file.ql>\n\
          \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\
-         \tqlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]"
+         \tqlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]\n\
+         \tqlang alg <maxcut|adiabatic-grover|bv|shor> [flags]"
     );
 }
 
@@ -870,4 +875,138 @@ fn escape_cli_json(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Dispatches `qlang alg` subcommands for MaxCut AQC, Adiabatic Grover, Bernstein–Vazirani, and Shor.
+///
+/// @param args Arguments following `alg`.
+/// @return `Ok(())` or `Err(String)`.
+fn handle_alg(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: qlang alg <maxcut|adiabatic-grover|bv|shor> [flags]".to_string());
+    }
+    match args[0].as_str() {
+        "maxcut" => handle_alg_maxcut(&args[1..]),
+        "adiabatic-grover" => handle_alg_adiabatic_grover(&args[1..]),
+        "bv" => handle_alg_bv(&args[1..]),
+        "shor" => handle_alg_shor(&args[1..]),
+        other => Err(format!("Unknown alg subcommand '{}'", other)),
+    }
+}
+
+/// Runs Adiabatic MaxCut on a CLI-specified `Graph` and prints JSON solution and gap metrics.
+///
+/// @param args Graph flags plus `--time <T>` and `--steps <M>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_alg_maxcut(args: &[String]) -> Result<(), String> {
+    let graph = build_cli_graph(args)?;
+    let total_time = get_flag_f64(args, "--time")?.unwrap_or(6.0);
+    let steps = get_flag_usize(args, "--steps")?.unwrap_or(48);
+    let report = run_adiabatic_maxcut(&graph, total_time, steps)?;
+    let gap_json = match report.get_minimum_spectral_gap() {
+        Some(g) => format!("{:.10}", g),
+        None => "null".to_string(),
+    };
+    println!(
+        "{{\"bestPartition\":{},\"bestCutValue\":{},\"optimalCutValue\":{},\"bestPartitionProbability\":{:.10},\"optimalSubspaceProbability\":{:.10},\"numQubits\":{},\"gateCount\":{},\"minimumSpectralGap\":{}}}",
+        report.get_best_partition(),
+        report.get_best_cut_value(),
+        report.get_optimal_cut_value(),
+        report.get_best_partition_probability(),
+        report.get_optimal_subspace_probability(),
+        report.get_num_qubits(),
+        report.get_gate_count(),
+        gap_json
+    );
+    Ok(())
+}
+
+/// Runs 2D Adiabatic Grover search with either linear or Roland–Cerf local schedule.
+///
+/// @param args Flags `--n <N>`, `--time <T>`, `--steps <M>`, optional `--local`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_alg_adiabatic_grover(args: &[String]) -> Result<(), String> {
+    let n = get_flag_usize(args, "--n")?.unwrap_or(64);
+    let total_time = get_flag_f64(args, "--time")?.unwrap_or(100.0);
+    let steps = get_flag_usize(args, "--steps")?.unwrap_or(400);
+    let local = args.iter().any(|a| a == "--local");
+    let report = run_adiabatic_grover(n, total_time, steps, local)?;
+    println!(
+        "{{\"searchSpaceSize\":{},\"analyticalMinGap\":{:.10},\"totalTime\":{:.6},\"usedLocalSchedule\":{},\"markedProbability\":{:.10}}}",
+        report.get_search_space_size(),
+        report.get_analytical_min_gap(),
+        report.get_total_time(),
+        report.used_local_schedule(),
+        report.get_marked_probability()
+    );
+    Ok(())
+}
+
+/// Runs single-query Bernstein–Vazirani in either phase-oracle or bit-oracle kickback mode.
+///
+/// @param args Flags `--qubits <n>`, `--secret <a>`, optional `--mode <phase|bit>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_alg_bv(args: &[String]) -> Result<(), String> {
+    let num_qubits = get_flag_usize(args, "--qubits")?.ok_or("Missing --qubits")?;
+    let secret = get_flag_usize(args, "--secret")?.ok_or("Missing --secret")?;
+    let mode_str = get_flag_value(args, "--mode").unwrap_or_else(|| "phase".to_string());
+    let mode = match mode_str.as_str() {
+        "phase" => OracleMode::PhaseOracle,
+        "bit" => OracleMode::BitOracleKickback,
+        other => return Err(format!("Unknown --mode '{}', expected 'phase' or 'bit'", other)),
+    };
+
+    let mut circuit = Circuit::new("bernstein_vazirani");
+    let reg = circuit.allocate_register(num_qubits);
+    synthesize_bernstein_vazirani(&mut circuit, &reg, secret, mode, "bv")?;
+    let state = Statevector::simulate(&circuit)?;
+    let probs = state.get_marginal_probabilities(circuit.get_readouts()[0].get_qubits());
+    let (recovered, prob) = probs
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, &p)| (i, p))
+        .unwrap_or((0, 0.0));
+    let qasm = emit_openqasm3(&circuit);
+
+    println!(
+        "{{\"numQubits\":{},\"secret\":{},\"recovered\":{},\"probability\":{:.10},\"mode\":\"{}\",\"gateCount\":{},\"openQasm3\":\"{}\"}}",
+        num_qubits,
+        secret,
+        recovered,
+        prob,
+        mode_str,
+        circuit.get_gates().len(),
+        escape_cli_json(&qasm)
+    );
+    Ok(())
+}
+
+/// Runs Shor's quantum order-finding + continued-fractions factoring algorithm.
+///
+/// @param args Flags `--n <N>`, `--base <a>`, optional `--counting <t>`, optional `--seed <s>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_alg_shor(args: &[String]) -> Result<(), String> {
+    let n = get_flag_usize(args, "--n")?.ok_or("Missing --n")?;
+    let base = get_flag_usize(args, "--base")?.ok_or("Missing --base")?;
+    let counting = get_flag_usize(args, "--counting")?.unwrap_or(8);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+    let report = run_shor_order_finding(n, base, counting, seed)?;
+    let factors_json = match report.get_factors() {
+        Some((p, q)) => format!("[{},{}]", p, q),
+        None => "null".to_string(),
+    };
+    println!(
+        "{{\"targetN\":{},\"baseA\":{},\"countingQubits\":{},\"workQubits\":{},\"circuitQubits\":{},\"foundOrder\":{},\"factors\":{},\"measuredPeak\":{},\"peakProbability\":{:.10}}}",
+        report.get_target_n(),
+        report.get_base_a(),
+        report.get_counting_qubits(),
+        report.get_work_qubits(),
+        report.get_circuit_qubits(),
+        report.get_found_order(),
+        factors_json,
+        report.get_measured_peak(),
+        report.get_peak_probability()
+    );
+    Ok(())
 }

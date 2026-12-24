@@ -809,6 +809,15 @@ impl TypeChecker {
                 }
                 Type::QRegister
             }
+            "maxCutAdiabatic" => {
+                self.check_named_or_positional(
+                    "Graph.maxCutAdiabatic",
+                    arguments,
+                    &[("time", Type::Float, true), ("steps", Type::Int, true)],
+                    span,
+                );
+                Type::Measurement
+            }
             _ => {
                 self.push_error(
                     SemanticErrorKind::UnknownMethod,
@@ -948,6 +957,21 @@ impl TypeChecker {
                     self.mark_consumed(name, ConsumptionReason::Measured, span);
                 }
                 Type::PhaseResult
+            }
+            "bernsteinVazirani" => {
+                self.check_named_or_positional(
+                    "QRegister.bernsteinVazirani",
+                    arguments,
+                    &[
+                        ("secret", Type::Int, true),
+                        ("mode", Type::String, false),
+                    ],
+                    span,
+                );
+                if let Expr::Identifier { name, .. } = receiver {
+                    self.mark_consumed(name, ConsumptionReason::Measured, span);
+                }
+                Type::Measurement
             }
             "measureAll" => {
                 if !arguments.is_empty() {

@@ -15,6 +15,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  runBernsteinVazirani,
+  runMaxCutAdiabaticFromEdges,
+  type AdiabaticMaxCutOptions,
+  type BernsteinVaziraniOptions,
+  type BernsteinVaziraniOutcome,
+  type MaxCutOutcome,
+} from "./algorithms.ts";
 import { synthesizeGraphStateFromEdges, type GraphStateOutcome } from "./mbqc.ts";
 
 /** Default shot count used when a caller omits `shots`. */
@@ -333,6 +341,16 @@ export class Graph {
   }
 
   /**
+   * Solves MaxCut on this graph via Adiabatic Quantum Computation (2nd-order Suzuki–Trotter evolution).
+   *
+   * @param options Optional evolution time `time` and Trotter step count `steps`.
+   * @return `MaxCutOutcome` reporting cut value, optimal-subspace probability, and spectral gap.
+   */
+  public maxCutAdiabatic(options?: AdiabaticMaxCutOptions): MaxCutOutcome {
+    return runMaxCutAdiabaticFromEdges(this.numVertices, this.edges, options);
+  }
+
+  /**
    * Runs a discrete-time Grover-coined flip-flop quantum walk on this graph.
    *
    * @param options Marked vertices, step count, and optional simulation settings.
@@ -510,6 +528,16 @@ export class QuantumRegister {
       openQasm3: qasm,
     };
   }
+
+  /**
+   * Runs single-query Bernstein–Vazirani on this register to recover `options.secret`.
+   *
+   * @param options Hidden integer `secret` and oracle mode (`"phase"` or `"bit"`).
+   * @return `BernsteinVaziraniOutcome` with recovered value, probability 1.0, and OpenQASM 3.0.
+   */
+  public bernsteinVazirani(options: BernsteinVaziraniOptions): BernsteinVaziraniOutcome {
+    return runBernsteinVazirani(this.numQubits, options);
+  }
 }
 
 /**
@@ -631,3 +659,16 @@ export {
   type VubqcOptions,
   type VubqcOutcome,
 } from "./mbqc.ts";
+
+export {
+  runAdiabaticGrover,
+  runShorFactor,
+  type AdiabaticGroverOptions,
+  type AdiabaticGroverOutcome,
+  type AdiabaticMaxCutOptions,
+  type BernsteinVaziraniOptions,
+  type BernsteinVaziraniOutcome,
+  type MaxCutOutcome,
+  type ShorOptions,
+  type ShorOutcome,
+} from "./algorithms.ts";

@@ -19,6 +19,8 @@ import {
   QuantumChannel,
   QuantumRegister,
   quantumSpace,
+  runAdiabaticGrover,
+  runShorFactor,
   runVubqcVerification,
   unambiguousStateDiscrimination,
 } from "../src/index.ts";
@@ -200,4 +202,39 @@ test("runVubqcVerification accepts honest Bob (100%) and rejects cheating Bob", 
   const cheater = runVubqcVerification({ rows: 2, cols: 5, trapVertex: 2, rounds: 25, cheatProbability: 0.5, seed: 7 });
   assert.equal(cheater.accepted, false);
   assert.ok(cheater.trapsFailed > 0);
+});
+
+test("Graph.cycle(4).maxCutAdiabatic finds optimal cut 4 with positive spectral gap", () => {
+  const result = Graph.cycle(4).maxCutAdiabatic({ time: 10.0, steps: 64 });
+  assert.equal(result.optimalCutValue, 4);
+  assert.equal(result.bestCutValue, 4);
+  assert.ok(result.optimalSubspaceProbability > 0.9);
+  assert.ok(result.minimumSpectralGap !== null && result.minimumSpectralGap > 0.1);
+});
+
+test("runAdiabaticGrover local Roland-Cerf schedule reaches >95% for N=64", () => {
+  const local = runAdiabaticGrover({ searchSpaceSize: 64, time: 80.0, steps: 500, localSchedule: true });
+  assert.ok(Math.abs(local.analyticalMinGap - 0.125) < 1e-8);
+  assert.ok(local.markedProbability > 0.95);
+});
+
+test("QuantumRegister.bernsteinVazirani recovers secret in both phase and bit-kickback modes", () => {
+  const reg = new QuantumRegister(5);
+  const phase = reg.bernsteinVazirani({ secret: 21, mode: "phase" });
+  const bit = reg.bernsteinVazirani({ secret: 21, mode: "bit" });
+  assert.equal(phase.recovered, 21);
+  assert.ok(Math.abs(phase.probability - 1.0) < 1e-8);
+  assert.equal(bit.recovered, 21);
+  assert.ok(Math.abs(bit.probability - 1.0) < 1e-8);
+  assert.ok(bit.openQasm3.includes("cx "));
+});
+
+test("runShorFactor factors N=15 (r=4) and N=21 (r=6) via quantum order finding + continued fractions", () => {
+  const r15 = runShorFactor({ n: 15, base: 7, countingQubits: 8, seed: 42 });
+  assert.equal(r15.foundOrder, 4);
+  assert.deepEqual(r15.factors, [3, 5]);
+
+  const r21 = runShorFactor({ n: 21, base: 2, countingQubits: 8, seed: 42 });
+  assert.equal(r21.foundOrder, 6);
+  assert.deepEqual(r21.factors, [3, 7]);
 });

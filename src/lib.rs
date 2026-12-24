@@ -11,6 +11,7 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends syntax, semantics, ir, desugar, optimize, simulator, codegen
 
+pub mod algorithms;
 pub mod codegen;
 pub mod desugar;
 pub mod ir;

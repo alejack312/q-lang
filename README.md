@@ -67,8 +67,9 @@
 - `src/simulator/` (`complex`, `statevector`, `sampler`): Contiguous `#[repr(C)]` 16-byte `Complex` statevector simulator using bit-stride loops, SplitMix64 + Xoshiro256++ deterministic shot sampling, and global-phase-invariant differential equivalence verification.
 - `src/qit/` (`matrix`, `state`, `channel`): General Quantum Information Theory core implementing dense complex matrix algebra with Hermitian Jacobi eigendecomposition, `DensityMatrix` (partial trace, canonical purification, von Neumann entropy, mutual/coherent information, trace distance, Uhlmann–Jozsa fidelity, partial transpose / Peres–Horodecki PPT criterion, negativity, Wootters concurrence, and CHSH Bell nonlocality), `QuantumChannel` (Kraus operators, Choi–Jamiołkowski isomorphism, CP/TP and Horodecki entanglement-breaking verification, minimal Stinespring dilation $V$ and complementary channel $\Lambda^c$), `Povm` (optimal USD POVM, Lüders instruments, and quantum-to-classical channel lifting).
 - `src/mbqc/` (`graph_state`, `calculus`, `simulator`, `blind`): Measurement-Based Quantum Computing engine implementing graph-state synthesis (`Graph.toGraphState()`, `Graph.brickwork(rows, cols)`), Pauli stabilizer generator verification ($K_u = X_u \bigotimes_{v \in N(u)} Z_v$), Danos–Kashefi–Panangaden Measurement Calculus (`N`, `E`, `M`, `X`, `Z`), definiteness checking (`D0`–`D3`), NEMC standardization, causal flow synthesis/verification (`OpenGraph`), branch-complete strong-determinism simulation across all $2^m$ branches, UBQC Protocol 1 (correctness + information-theoretic blindness), and VUBQC trap-and-dummy verification.
+- `src/algorithms/` (`adiabatic`, `bernstein_vazirani`, `shor`): High-level quantum algorithms from Sorbonne QAlg Lectures 1 & 3 — Adiabatic MaxCut (`Graph.maxCutAdiabatic`, compiled into pure elementary 2nd-order Suzuki–Trotter gates + symmetry-sector spectral gap analyzer), 2D Adiabatic Grover (linear and Roland–Cerf local schedule), single-query Bernstein–Vazirani (`QRegister.bernsteinVazirani`, phase and bit-oracle kickback modes), and Shor's quantum order-finding + continued-fractions integer factoring.
 - `src/codegen/` (`qasm`, `typescript`): Emits `OPENQASM 3.0;` with `stdgates.inc` and strictly typed `.ts` bindings.
-- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`) backed by the native `qlang` CLI binary.
+- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`, `runAdiabaticGrover`, `runShorFactor`) backed by the native `qlang` CLI binary.
 
 ### Data Structures & Performance Optimizations
 
@@ -132,9 +133,16 @@
 - `test_ubqc_protocol1_correctness_and_blindness`: Proves UBQC Protocol 1 achieves unit correctness fidelity ($1.0$) and zero trace distance from $\frac{1}{2}I$ (information-theoretic blindness).
 - `test_vubqc_trap_completeness_and_soundness`: Proves honest Bob passes 40/40 brickwork trap rounds while cheating Bob is rejected.
 
+### Adiabatic QC, Bernstein–Vazirani & Shor Suite (`tests/adiabatic_shor_bv_tests.rs`)
+
+- `test_adiabatic_maxcut_cycle_graphs_and_ql_syntax`: Proves Adiabatic MaxCut finds exact optimal cuts on $C_4$ and $C_5$ with $>90\%$ optimal-subspace probability, positive symmetry-sector spectral gap, pure elementary OpenQASM 3.0 output, and verified optimizer `Rx` merging.
+- `test_adiabatic_grover_gap_and_roland_cerf_schedule`: Proves exact analytical gap $\Delta_{\min} = 1/\sqrt{N}$ ($0.125$ for $N=64$) and shows the Roland–Cerf local schedule reaches $>95\%$ marked probability while outperforming the linear schedule.
+- `test_bernstein_vazirani_phase_and_bit_oracle_equivalence`: Proves both phase-oracle and bit-oracle kickback modes recover the 5-qubit secret `21` with probability $1.0$ in 1 query and enforce affine use-after-measure safety.
+- `test_shor_order_finding_and_factoring_15_and_21`: Proves continued-fraction convergents and full quantum order-finding + factoring circuits recover $r = 4 \to (3, 5)$ for $N = 15$ and non-dyadic $r = 6 \to (3, 7)$ for $N = 21$.
+
 ### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
 
-- Verifies `Graph.complete(4).quantumWalk(...)`, `Graph.complete(4).continuousQuantumWalk(...)`, `Graph.fromEdges(...)`, `Graph.cycle(4).toGraphState()`, `Graph.brickwork(2, 5).toGraphState()`, `quantumSpace(items).quantumSearch(...)`, `new QuantumRegister(4).qpe(...)`, static no-cloning error propagation via `checkSource(...)`, `QuantumChannel` Choi/Stinespring/entanglement-breaking operations, `DensityMatrix` PPT/concurrence/CHSH/traceDistance/fidelity, `unambiguousStateDiscrimination()`, `MbqcPattern` standardization/flow/UBQC, and `runVubqcVerification()`.
+- Verifies all 17 end-to-end TypeScript tests across Quantum Walks, Grover Search, QPE, no-cloning checks, `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, and `runShorFactor()`.
 
 ## How to Build, Run, and Test
 

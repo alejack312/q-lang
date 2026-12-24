@@ -7,6 +7,8 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends desugar::algorithms, ir::circuit, ir::graph, syntax::ast, syntax::span
 
+use crate::algorithms::adiabatic::synthesize_adiabatic_maxcut;
+use crate::algorithms::bernstein_vazirani::{synthesize_bernstein_vazirani, OracleMode};
 use crate::desugar::algorithms::{
     emit_inverse_qft, emit_qft, synthesize_continuous_quantum_walk,
     synthesize_discrete_quantum_walk, synthesize_grover_search, synthesize_qpe,
@@ -660,6 +662,15 @@ impl Lowerer {
                 let reg = emit_graph_state_into(&mut self.circuit, graph);
                 Ok(CompileValue::QRegister(reg))
             }
+            "maxCutAdiabatic" => {
+                let resolved = self.resolve_args(arguments, &["time", "steps"], span)?;
+                let time = Self::extract_float(resolved[0].clone().unwrap(), "time", span)?;
+                let steps = Self::extract_usize(resolved[1].clone().unwrap(), "steps", span)?;
+                let name = self.allocate_readout_name(binding_hint, "maxcut_adiabatic");
+                synthesize_adiabatic_maxcut(&mut self.circuit, graph, time, steps, &name)
+                    .map_err(|msg| LowerError::new(msg, span))?;
+                Ok(CompileValue::ReadoutRef(name))
+            }
             _ => Err(LowerError::new(
                 format!("Unknown Graph method '{}'", method),
                 span,
@@ -790,6 +801,29 @@ impl Lowerer {
                 let phase = Self::extract_float(resolved[0].clone().unwrap(), "phase", span)?;
                 let name = self.allocate_readout_name(binding_hint, "phase_estimation");
                 synthesize_qpe(&mut self.circuit, reg, phase, &name);
+                Ok(CompileValue::ReadoutRef(name))
+            }
+            "bernsteinVazirani" => {
+                let resolved = self.resolve_args(arguments, &["secret", "mode"], span)?;
+                let secret = Self::extract_usize(resolved[0].clone().unwrap(), "secret", span)?;
+                let mode = match &resolved[1] {
+                    Some(CompileValue::String(label)) if label == "bit" => {
+                        OracleMode::BitOracleKickback
+                    }
+                    Some(CompileValue::String(label)) if label == "phase" => {
+                        OracleMode::PhaseOracle
+                    }
+                    Some(CompileValue::String(other)) => {
+                        return Err(LowerError::new(
+                            format!("Unknown Bernstein-Vazirani mode '{}', expected 'phase' or 'bit'", other),
+                            span,
+                        ));
+                    }
+                    _ => OracleMode::PhaseOracle,
+                };
+                let name = self.allocate_readout_name(binding_hint, "bernstein_vazirani");
+                synthesize_bernstein_vazirani(&mut self.circuit, reg, secret, mode, &name)
+                    .map_err(|msg| LowerError::new(msg, span))?;
                 Ok(CompileValue::ReadoutRef(name))
             }
             "measureAll" => {
