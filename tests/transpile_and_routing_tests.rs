@@ -869,3 +869,80 @@ fn test_cli_dispatch_transpile_and_resources_commands() {
     assert_eq!(hh.distance(0, 2), 2);
     assert!((FRAC_1_SQRT_2 * FRAC_1_SQRT_2 - 0.5).abs() < 1e-12);
 }
+
+/// Cross-milestone integration test verifying Milestones 1, 2, and 3 compose soundly:
+/// - Milestone 2 auto-uncomputed `mfree` circuits transpile & SABRE-route on `linear_chain`
+///   into IBM Eagle native gates with exact permutation-aware fidelity 1.0.
+/// - Milestone 1 dynamic ops (`measureBit`, `reset`, runtime `if`) are rejected inside
+///   Milestone 2 `mfree` / `qfree` circuits at compile time.
+/// - Milestone 3 `transpile_circuit` cleanly rejects dynamic Milestone 1 circuits.
+#[test]
+fn test_cross_milestone_composition_m1_m2_m3() {
+    // 1. Auto-uncomputed mfree phase-kickback circuit -> SABRE-routed IBM Eagle linear chain.
+    let m2_src = r#"
+        mfree circuit phaseFlipAnd(const a: Qubit, const b: Qubit) {
+            let tmp: Qubit = Qubit();
+            ccx(a, b, tmp);
+            tmp.z();
+        }
+        let a: Qubit = Qubit();
+        let b: Qubit = Qubit();
+        a.h();
+        b.h();
+        phaseFlipAnd(a, b);
+    "#;
+    let m2_output = compile_source("m2_phase_flip", m2_src)
+        .expect("auto-uncomputed mfree circuit should compile");
+    let m2_circuit = m2_output.get_optimized_circuit();
+    assert_eq!(m2_circuit.get_uncomputed_ancillas().len(), 1);
+
+    let target = HardwareTarget::linear_chain(m2_circuit.get_num_qubits())
+        .expect("linear chain target")
+        .with_basis(NativeBasis::IbmEagle);
+    let outcome = transpile_circuit(m2_circuit, &target)
+        .expect("auto-uncomputed mfree circuit should transpile onto IBM Eagle linear chain");
+    assert_hardware_compliance(outcome.get_circuit(), &target);
+    let fidelity = verify_transpiled_equivalence(
+        m2_circuit,
+        outcome.get_circuit(),
+        outcome.get_final_layout(),
+        1e-8,
+    )
+    .expect("transpiled verification should succeed");
+    assert!(
+        fidelity > 0.999999,
+        "auto-uncomputed transpiled circuit fidelity expected 1.0, got {}",
+        fidelity
+    );
+
+    // 2. Dynamic `measureBit` and `reset` are rejected inside `mfree` circuits.
+    let illegal_mfree = r#"
+        mfree circuit bad(q: Qubit) {
+            let b: Bit = q.measureBit();
+            q.reset();
+        }
+    "#;
+    let err = compile_source("illegal_mfree", illegal_mfree)
+        .expect_err("measureBit/reset must be rejected inside mfree circuits");
+    match err {
+        q_lang::CompileError::Semantic(errs) => {
+            assert!(errs.iter().any(|e| matches!(
+                e.get_kind(),
+                q_lang::semantics::types::SemanticErrorKind::EffectViolation
+            )));
+        }
+        other => panic!("expected Semantic(EffectViolation), got {:?}", other),
+    }
+
+    // 3. Static hardware transpiler cleanly rejects dynamic mid-circuit feedback circuits.
+    let dyn_src = fs::read_to_string("examples/dynamic_teleportation.ql")
+        .expect("read dynamic_teleportation.ql");
+    let dyn_output =
+        compile_source("dynamic_teleportation", &dyn_src).expect("compile dynamic_teleportation");
+    let dyn_circuit = dyn_output.get_optimized_circuit();
+    assert!(dyn_circuit.is_dynamic());
+    let all_to_all = HardwareTarget::all_to_all(4).expect("all-to-all target");
+    let err = transpile_circuit(dyn_circuit, &all_to_all)
+        .expect_err("static transpiler must reject dynamic circuits");
+    assert!(err.contains("dynamic"));
+}

@@ -26,7 +26,9 @@ use std::time::Instant;
 
 /// All example `.ql` programs bundled in `examples/` that must pass `check`, `run`, `verify`, and `qasm`.
 const EXAMPLE_FILES: &[&str] = &[
+    "examples/auto_uncompute.ql",
     "examples/bell_circuit.ql",
+    "examples/dynamic_teleportation.ql",
     "examples/graph_state.ql",
     "examples/grover_search.ql",
     "examples/iqp_circuits.ql",

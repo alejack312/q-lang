@@ -270,6 +270,104 @@ impl Gate {
             | Gate::DensityPrep { qubits, .. } => qubits.clone(),
         }
     }
+
+    /// Returns the exact unitary adjoint $G^\dagger$ of this gate, or `None` for non-unitary ops.
+    ///
+    /// Self-inverse gates (`H`, `X`, `Y`, `Z`, `Cx`, `Cz`, `Swap`, `Ccx`) return `Some(self.clone())`,
+    /// `S`/`Sdg` and `T`/`Tdg` swap, parametric rotations negate their angle, and `UnitaryMatrix`
+    /// returns the conjugate transpose $U^\dagger$. Non-unitary `Channel`, `DensityPrep`, and
+    /// `StatePrep` instructions return `None`.
+    ///
+    /// @return `Some(Gate)` representing $G^\dagger$, or `None` if non-unitary.
+    pub fn adjoint(&self) -> Option<Gate> {
+        match self {
+            Gate::H(_)
+            | Gate::X(_)
+            | Gate::Y(_)
+            | Gate::Z(_)
+            | Gate::Cx { .. }
+            | Gate::Cz { .. }
+            | Gate::Swap(_, _)
+            | Gate::Ccx { .. } => Some(self.clone()),
+            Gate::S(q) => Some(Gate::Sdg(*q)),
+            Gate::Sdg(q) => Some(Gate::S(*q)),
+            Gate::T(q) => Some(Gate::Tdg(*q)),
+            Gate::Tdg(q) => Some(Gate::T(*q)),
+            Gate::Rx(q, theta) => Some(Gate::Rx(*q, -*theta)),
+            Gate::Ry(q, theta) => Some(Gate::Ry(*q, -*theta)),
+            Gate::Rz(q, theta) => Some(Gate::Rz(*q, -*theta)),
+            Gate::Phase(q, theta) => Some(Gate::Phase(*q, -*theta)),
+            Gate::CPhase {
+                control,
+                target,
+                angle,
+            } => Some(Gate::CPhase {
+                control: *control,
+                target: *target,
+                angle: -*angle,
+            }),
+            Gate::UnitaryMatrix {
+                label,
+                qubits,
+                dimension,
+                entries,
+            } => {
+                let d = *dimension;
+                if entries.len() != d.checked_mul(d)? {
+                    return None;
+                }
+                let mut dagger = Vec::with_capacity(entries.len());
+                for r in 0..d {
+                    for c in 0..d {
+                        let entry = entries[c * d + r];
+                        dagger.push(Amplitude::new(entry.get_real(), -entry.get_imag()));
+                    }
+                }
+                Some(Gate::UnitaryMatrix {
+                    label: format!("{}_dag", label),
+                    qubits: qubits.clone(),
+                    dimension: d,
+                    entries: dagger,
+                })
+            }
+            Gate::Channel { .. } | Gate::DensityPrep { .. } | Gate::StatePrep { .. } => None,
+        }
+    }
+
+    /// Returns `true` if this gate is a classical basis-preserving permutation (`X`, `Cx`, `Ccx`, `Swap`).
+    ///
+    /// @return Whether the gate is strictly `qfree`.
+    pub fn is_qfree(&self) -> bool {
+        matches!(
+            self,
+            Gate::X(_) | Gate::Cx { .. } | Gate::Ccx { .. } | Gate::Swap(_, _)
+        )
+    }
+
+    /// Returns `true` if this gate is diagonal in the computational basis (preserves basis states up to phase).
+    ///
+    /// @return Whether the gate is diagonal (`Z`, `S`, `Sdg`, `T`, `Tdg`, `Rz`, `Phase`, `Cz`, `CPhase`).
+    pub fn is_diagonal(&self) -> bool {
+        matches!(
+            self,
+            Gate::Z(_)
+                | Gate::S(_)
+                | Gate::Sdg(_)
+                | Gate::T(_)
+                | Gate::Tdg(_)
+                | Gate::Rz(_, _)
+                | Gate::Phase(_, _)
+                | Gate::Cz { .. }
+                | Gate::CPhase { .. }
+        )
+    }
+
+    /// Returns `true` if this gate is unitary (neither a Kraus `Channel` nor `DensityPrep`).
+    ///
+    /// @return Whether the gate is measurement-free and channel-free (`mfree`).
+    pub fn is_mfree(&self) -> bool {
+        !matches!(self, Gate::Channel { .. } | Gate::DensityPrep { .. })
+    }
 }
 
 /// High-level semantic classification of a compiled measurement readout.
@@ -356,6 +454,7 @@ pub struct Circuit {
     ops: Vec<Op>,
     gates: Vec<Gate>,
     readouts: Vec<Readout>,
+    uncomputed_ancillas: Vec<QubitId>,
 }
 
 impl Circuit {
@@ -371,6 +470,7 @@ impl Circuit {
             ops: Vec::new(),
             gates: Vec::new(),
             readouts: Vec::new(),
+            uncomputed_ancillas: Vec::new(),
         }
     }
 
@@ -387,6 +487,24 @@ impl Circuit {
         gates: Vec<Gate>,
         readouts: Vec<Readout>,
     ) -> Self {
+        Self::from_parts_with_ancillas(name, num_qubits, gates, readouts, Vec::new())
+    }
+
+    /// Constructs a static `Circuit` from explicit components including automatically uncomputed ancilla metadata.
+    ///
+    /// @param name Logical circuit name.
+    /// @param num_qubits Total allocated qubit count.
+    /// @param gates Ordered gate sequence.
+    /// @param readouts Declared measurement readouts.
+    /// @param uncomputed_ancillas Local ancilla qubits automatically restored to $|0\rangle$.
+    /// @return Constructed `Circuit`.
+    pub fn from_parts_with_ancillas(
+        name: impl Into<String>,
+        num_qubits: usize,
+        gates: Vec<Gate>,
+        readouts: Vec<Readout>,
+        uncomputed_ancillas: Vec<QubitId>,
+    ) -> Self {
         let ops: Vec<Op> = gates.iter().cloned().map(Op::Gate).collect();
         Self {
             name: name.into(),
@@ -395,6 +513,7 @@ impl Circuit {
             ops,
             gates,
             readouts,
+            uncomputed_ancillas,
         }
     }
 
@@ -413,6 +532,26 @@ impl Circuit {
         ops: Vec<Op>,
         readouts: Vec<Readout>,
     ) -> Self {
+        Self::from_ops_with_ancillas(name, num_qubits, num_cbits, ops, readouts, Vec::new())
+    }
+
+    /// Constructs a `Circuit` from structured `Op` instructions including uncomputed ancilla metadata.
+    ///
+    /// @param name Logical circuit name.
+    /// @param num_qubits Total allocated qubit count.
+    /// @param num_cbits Total allocated classical bit count.
+    /// @param ops Ordered structured `Op` sequence.
+    /// @param readouts Declared terminal measurement readouts.
+    /// @param uncomputed_ancillas Local ancilla qubits automatically restored to $|0\rangle$.
+    /// @return Constructed `Circuit`.
+    pub fn from_ops_with_ancillas(
+        name: impl Into<String>,
+        num_qubits: usize,
+        num_cbits: usize,
+        ops: Vec<Op>,
+        readouts: Vec<Readout>,
+        uncomputed_ancillas: Vec<QubitId>,
+    ) -> Self {
         let mut gates = Vec::new();
         collect_gates_from_ops(&ops, &mut gates);
         Self {
@@ -422,7 +561,35 @@ impl Circuit {
             ops,
             gates,
             readouts,
+            uncomputed_ancillas,
         }
+    }
+
+    /// Records a local ancilla `QubitId` that was automatically uncomputed back to $|0\rangle$.
+    ///
+    /// @param qubit Automatically uncomputed ancilla qubit identifier.
+    pub fn record_uncomputed_ancilla(&mut self, qubit: QubitId) {
+        if !self.uncomputed_ancillas.contains(&qubit) {
+            self.uncomputed_ancillas.push(qubit);
+        }
+    }
+
+    /// Returns the slice of local ancilla `QubitId`s automatically uncomputed during lowering.
+    ///
+    /// @return Slice of uncomputed ancilla `QubitId`s.
+    pub fn get_uncomputed_ancillas(&self) -> &[QubitId] {
+        &self.uncomputed_ancillas
+    }
+
+    /// Removes and returns all gates starting at `start_index` (synchronizing `ops` for static circuits).
+    ///
+    /// @param start_index Starting index in the gate/op buffer.
+    /// @return Drained tail of `Gate` instructions.
+    pub fn drain_gates_from(&mut self, start_index: usize) -> Vec<Gate> {
+        let drained_ops = self.drain_ops_from(start_index);
+        let mut drained_gates = Vec::new();
+        collect_gates_from_ops(&drained_ops, &mut drained_gates);
+        drained_gates
     }
 
     /// Allocates one fresh qubit initialized to $|0\rangle$ and returns its `QubitId`.

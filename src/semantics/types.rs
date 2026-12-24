@@ -11,6 +11,8 @@ use crate::syntax::ast::TypeAnnotation;
 use crate::syntax::span::Span;
 use std::fmt;
 
+pub use crate::syntax::ast::CircuitEffect;
+
 /// Internal resolved static type of an expression or binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
@@ -185,6 +187,7 @@ impl ValueStage {
 pub enum ConsumptionReason {
     Moved { target: String },
     Measured,
+    Returned,
     ConsumedByCircuit { circuit_name: String },
 }
 
@@ -207,6 +210,9 @@ pub enum SemanticErrorKind {
     UnknownMethod,
     StageMismatch,
     BranchOwnershipMismatch,
+    EffectViolation,
+    ConstViolation,
+    UnsafeUncomputation,
 }
 
 /// Immutable diagnostic emitted by the static type and affine checker.

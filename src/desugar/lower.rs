@@ -13,6 +13,7 @@ use crate::desugar::algorithms::{
     emit_inverse_qft, emit_qft, synthesize_continuous_quantum_walk,
     synthesize_discrete_quantum_walk, synthesize_grover_search, synthesize_qpe,
 };
+use crate::desugar::uncompute::UncomputeStack;
 use crate::iqp::circuit::{emit_iqp_into, iqp_expectation_mc};
 use crate::iqp::hypergraph::Hypergraph;
 use crate::iqp::init::{default_iqp_seed, InitScheme};
@@ -26,7 +27,8 @@ use crate::qit::matrix::Matrix;
 use crate::qit::state::DensityMatrix;
 use crate::simulator::complex::Complex;
 use crate::syntax::ast::{
-    BinaryOp, CallArgument, CircuitDecl, Expr, LoopUpdate, Program, Statement, UnaryOp,
+    BinaryOp, CallArgument, CircuitDecl, CircuitEffect, Expr, LoopUpdate, Program, Statement,
+    UnaryOp,
 };
 use crate::syntax::span::Span;
 use std::collections::{HashMap, HashSet};
@@ -126,6 +128,7 @@ pub struct Lowerer {
     scopes: Vec<HashMap<String, CompileValue>>,
     circuit_decls: HashMap<String, CircuitDecl>,
     readout_counter: usize,
+    uncompute: UncomputeStack,
 }
 
 impl Lowerer {
@@ -150,6 +153,7 @@ impl Lowerer {
             scopes: vec![root],
             circuit_decls: HashMap::new(),
             readout_counter: 0,
+            uncompute: UncomputeStack::new(),
         }
     }
 
@@ -192,6 +196,7 @@ impl Lowerer {
                     Some(expr) => self.lower_expr(expr, None)?,
                     None => CompileValue::Void,
                 };
+                self.mark_value_consumed(&returned);
                 Ok(Some(returned))
             }
             Statement::ForRange {
@@ -205,13 +210,20 @@ impl Lowerer {
                 let end_val = self.expect_int(end, "loop end", *span)?;
                 for i in start_val..end_val {
                     self.push_scope();
+                    self.uncompute.push_block_scope();
                     self.define_value(variable.clone(), CompileValue::Int(i));
                     for inner in body {
                         if let Some(ret) = self.lower_statement(inner)? {
+                            self.uncompute
+                                .pop_block_scope_and_uncompute(&mut self.circuit)
+                                .map_err(|msg| LowerError::new(msg, *span))?;
                             self.pop_scope();
                             return Ok(Some(ret));
                         }
                     }
+                    self.uncompute
+                        .pop_block_scope_and_uncompute(&mut self.circuit)
+                        .map_err(|msg| LowerError::new(msg, *span))?;
                     self.pop_scope();
                 }
                 Ok(None)
@@ -244,13 +256,20 @@ impl Lowerer {
                     }
 
                     self.push_scope();
+                    self.uncompute.push_block_scope();
                     for inner in body {
                         if let Some(ret) = self.lower_statement(inner)? {
+                            self.uncompute
+                                .pop_block_scope_and_uncompute(&mut self.circuit)
+                                .map_err(|msg| LowerError::new(msg, *span))?;
                             self.pop_scope();
                             self.pop_scope();
                             return Ok(Some(ret));
                         }
                     }
+                    self.uncompute
+                        .pop_block_scope_and_uncompute(&mut self.circuit)
+                        .map_err(|msg| LowerError::new(msg, *span))?;
                     self.pop_scope();
 
                     current = match update {
@@ -284,12 +303,19 @@ impl Lowerer {
                 if let CompileValue::Bool(cond) = cond_val {
                     let branch = if cond { then_branch } else { else_branch };
                     self.push_scope();
+                    self.uncompute.push_block_scope();
                     for inner in branch {
                         if let Some(ret) = self.lower_statement(inner)? {
+                            self.uncompute
+                                .pop_block_scope_and_uncompute(&mut self.circuit)
+                                .map_err(|msg| LowerError::new(msg, *span))?;
                             self.pop_scope();
                             return Ok(Some(ret));
                         }
                     }
+                    self.uncompute
+                        .pop_block_scope_and_uncompute(&mut self.circuit)
+                        .map_err(|msg| LowerError::new(msg, *span))?;
                     self.pop_scope();
                     return Ok(None);
                 }
@@ -300,8 +326,12 @@ impl Lowerer {
 
                 let then_start = self.circuit.get_ops().len();
                 self.push_scope();
+                self.uncompute.push_block_scope();
                 for inner in then_branch {
                     if self.lower_statement(inner)?.is_some() {
+                        self.uncompute
+                            .pop_block_scope_and_uncompute(&mut self.circuit)
+                            .map_err(|msg| LowerError::new(msg, *span))?;
                         self.pop_scope();
                         return Err(LowerError::new(
                             "Cannot execute 'return' inside a runtime classical 'if' branch",
@@ -309,13 +339,20 @@ impl Lowerer {
                         ));
                     }
                 }
+                self.uncompute
+                    .pop_block_scope_and_uncompute(&mut self.circuit)
+                    .map_err(|msg| LowerError::new(msg, *span))?;
                 self.pop_scope();
                 let then_ops = self.circuit.drain_ops_from(then_start);
 
                 let else_start = self.circuit.get_ops().len();
                 self.push_scope();
+                self.uncompute.push_block_scope();
                 for inner in else_branch {
                     if self.lower_statement(inner)?.is_some() {
+                        self.uncompute
+                            .pop_block_scope_and_uncompute(&mut self.circuit)
+                            .map_err(|msg| LowerError::new(msg, *span))?;
                         self.pop_scope();
                         return Err(LowerError::new(
                             "Cannot execute 'return' inside a runtime classical 'else' branch",
@@ -323,6 +360,9 @@ impl Lowerer {
                         ));
                     }
                 }
+                self.uncompute
+                    .pop_block_scope_and_uncompute(&mut self.circuit)
+                    .map_err(|msg| LowerError::new(msg, *span))?;
                 self.pop_scope();
                 let else_ops = self.circuit.drain_ops_from(else_start);
 
@@ -448,6 +488,11 @@ impl Lowerer {
                 arguments,
                 span,
             } => self.lower_call(callee, arguments, binding_hint, *span),
+            Expr::AdjointCall {
+                callee,
+                arguments,
+                span,
+            } => self.inline_adjoint_circuit(callee, arguments, *span),
             Expr::MethodCall {
                 receiver,
                 method,
@@ -670,7 +715,11 @@ impl Lowerer {
         span: Span,
     ) -> Result<CompileValue, LowerError> {
         match callee {
-            "Qubit" => Ok(CompileValue::Qubit(self.circuit.allocate_qubit())),
+            "Qubit" => {
+                let q = self.circuit.allocate_qubit();
+                self.uncompute.register_ancilla(q);
+                Ok(CompileValue::Qubit(q))
+            }
             "QRegister" => {
                 let count = self.expect_int(arguments[0].get_value(), "QRegister size", span)?;
                 if count <= 0 {
@@ -679,9 +728,9 @@ impl Lowerer {
                         span,
                     ));
                 }
-                Ok(CompileValue::QRegister(
-                    self.circuit.allocate_register(count as usize),
-                ))
+                let reg = self.circuit.allocate_register(count as usize);
+                self.uncompute.register_ancillas(&reg);
+                Ok(CompileValue::QRegister(reg))
             }
             "h" | "x" | "y" | "z" | "s" | "sdg" | "t" | "tdg" => {
                 let q = self.expect_qubit(arguments[0].get_value(), span)?;
@@ -695,7 +744,7 @@ impl Lowerer {
                     "t" => Gate::T(q),
                     _ => Gate::Tdg(q),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "rx" | "ry" | "rz" | "phase" => {
@@ -707,7 +756,7 @@ impl Lowerer {
                     "rz" => Gate::Rz(q, angle),
                     _ => Gate::Phase(q, angle),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "cx" | "cnot" | "cz" | "swap" => {
@@ -730,7 +779,7 @@ impl Lowerer {
                     },
                     _ => Gate::Swap(q0, q1),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "cphase" => {
@@ -743,7 +792,7 @@ impl Lowerer {
                     ));
                 }
                 let angle = self.expect_float(arguments[2].get_value(), "angle", span)?;
-                self.circuit.push_gate(Gate::CPhase {
+                self.emit_gate(Gate::CPhase {
                     control: q0,
                     target: q1,
                     angle,
@@ -754,7 +803,7 @@ impl Lowerer {
                 let c0 = self.expect_qubit(arguments[0].get_value(), span)?;
                 let c1 = self.expect_qubit(arguments[1].get_value(), span)?;
                 let target = self.expect_qubit(arguments[2].get_value(), span)?;
-                self.circuit.push_gate(Gate::Ccx {
+                self.emit_gate(Gate::Ccx {
                     control_a: c0,
                     control_b: c1,
                     target,
@@ -775,6 +824,7 @@ impl Lowerer {
                         }
                     }
                 }
+                self.uncompute.mark_consumed_all(&qubits);
                 let name = self.allocate_readout_name(binding_hint, "measurement");
                 self.circuit
                     .push_readout(Readout::new(name.clone(), qubits, ReadoutKind::Bitstring));
@@ -802,16 +852,37 @@ impl Lowerer {
                 let (label, povm) = self.expect_povm(arguments[1].get_value(), span)?;
                 self.emit_povm_readout(&label, &povm, qubits, binding_hint, span)
             }
-            _ => self.inline_user_circuit(callee, arguments, binding_hint, span),
+            _ => self.inline_user_circuit(callee, arguments, binding_hint, span, true),
         }
     }
 
-    /// Inlines a user-defined `circuit` body into the flat Core Quantum IR.
+    /// Emits a single IR `Gate` into `self.circuit` and records it if it writes to a local ancilla.
+    ///
+    /// @param gate Quantum gate instruction to emit.
+    fn emit_gate(&mut self, gate: Gate) {
+        self.uncompute.record_single_gate_producer(&gate);
+        self.circuit.push_gate(gate);
+    }
+
+    /// Marks any `QubitId`s carried by `val` as consumed in the current uncomputation frame.
+    ///
+    /// @param val Compile-time value being returned or measured.
+    fn mark_value_consumed(&mut self, val: &CompileValue) {
+        match val {
+            CompileValue::Qubit(q) => self.uncompute.mark_consumed(*q),
+            CompileValue::QRegister(qs) => self.uncompute.mark_consumed_all(qs),
+            _ => {}
+        }
+    }
+
+    /// Inlines a user-defined `circuit` body into the flat Core Quantum IR, automatically
+    /// uncomputing every unmeasured, unreturned local ancilla upon scope exit.
     ///
     /// @param callee Circuit name.
     /// @param arguments Evaluated call arguments.
     /// @param binding_hint Optional enclosing `let` name to rename the returned readout.
     /// @param span Call span.
+    /// @param record_in_caller Whether to record emitted `qfree` gates on caller ancillas.
     /// @return Returned `CompileValue` from the circuit body.
     fn inline_user_circuit(
         &mut self,
@@ -819,6 +890,7 @@ impl Lowerer {
         arguments: &[CallArgument],
         binding_hint: Option<&str>,
         span: Span,
+        record_in_caller: bool,
     ) -> Result<CompileValue, LowerError> {
         let decl = self
             .circuit_decls
@@ -831,7 +903,22 @@ impl Lowerer {
             evaluated_args.push(self.lower_expr(arg.get_value(), None)?);
         }
 
+        // Identify non-`const` quantum arguments so nested `qfree` calls targeting a caller
+        // ancilla can record their full emitted gate slice for outer scope uncomputation.
+        let mut mutable_quantum_targets: Vec<Vec<QubitId>> = Vec::new();
+        for (param, val) in decl.get_parameters().iter().zip(evaluated_args.iter()) {
+            if !param.is_const() {
+                match val {
+                    CompileValue::Qubit(q) => mutable_quantum_targets.push(vec![*q]),
+                    CompileValue::QRegister(qs) => mutable_quantum_targets.push(qs.clone()),
+                    _ => {}
+                }
+            }
+        }
+
+        let start_gate_idx = self.circuit.get_gates().len();
         self.push_scope();
+        self.uncompute.push_circuit_frame();
         for (param, val) in decl.get_parameters().iter().zip(evaluated_args.into_iter()) {
             self.define_value(param.get_name().to_string(), val);
         }
@@ -843,7 +930,40 @@ impl Lowerer {
                 break;
             }
         }
+        self.uncompute
+            .pop_circuit_frame_and_uncompute(&mut self.circuit)
+            .map_err(|msg| LowerError::new(msg, span))?;
         self.pop_scope();
+
+        if record_in_caller
+            && decl.get_effect() == CircuitEffect::QFree
+            && self.uncompute.is_active()
+        {
+            let emitted_gates = self.circuit.get_gates()[start_gate_idx..].to_vec();
+            if mutable_quantum_targets.len() == 1 {
+                let target_qubits = &mutable_quantum_targets[0];
+                if target_qubits
+                    .first()
+                    .is_some_and(|&q| self.uncompute.owns_live_ancilla(q))
+                {
+                    self.uncompute
+                        .record_qfree_call_producer(target_qubits, emitted_gates);
+                }
+            } else if mutable_quantum_targets.is_empty() {
+                match &returned {
+                    CompileValue::Qubit(q) => {
+                        self.uncompute.register_ancilla(*q);
+                        self.uncompute
+                            .record_qfree_call_producer(&[*q], emitted_gates);
+                    }
+                    CompileValue::QRegister(qs) => {
+                        self.uncompute.register_ancillas(qs);
+                        self.uncompute.record_qfree_call_producer(qs, emitted_gates);
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // If the caller bound the returned readout (`let bell = bellPair();`), adopt that label.
         if let (Some(target_name), CompileValue::ReadoutRef(old_name)) = (binding_hint, &returned) {
@@ -853,6 +973,93 @@ impl Lowerer {
         }
 
         Ok(returned)
+    }
+
+    /// Lowers an `adjoint circuitName(args...)` invocation by emitting the exact reversed
+    /// adjoint of all IR gates produced by `circuitName`.
+    ///
+    /// @param callee Unitary (`mfree` or `qfree`) circuit identifier.
+    /// @param arguments Call arguments.
+    /// @param span Call span.
+    /// @return `CompileValue::Void` or `Err(LowerError)`.
+    fn inline_adjoint_circuit(
+        &mut self,
+        callee: &str,
+        arguments: &[CallArgument],
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let decl = self
+            .circuit_decls
+            .get(callee)
+            .cloned()
+            .ok_or_else(|| LowerError::new(format!("Undefined circuit '{}'", callee), span))?;
+
+        let mut mutable_quantum_targets: Vec<Vec<QubitId>> = Vec::new();
+        for (param, arg) in decl.get_parameters().iter().zip(arguments.iter()) {
+            if !param.is_const() {
+                if let Ok(val) = self.lower_expr(arg.get_value(), None) {
+                    match val {
+                        CompileValue::Qubit(q) => mutable_quantum_targets.push(vec![q]),
+                        CompileValue::QRegister(qs) => mutable_quantum_targets.push(qs),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let start_op_idx = self.circuit.get_ops().len();
+        let _ = self.inline_user_circuit(callee, arguments, None, span, false)?;
+        let forward_ops = self.circuit.drain_ops_from(start_op_idx);
+
+        let mut forward_gates = Vec::with_capacity(forward_ops.len());
+        for op in forward_ops {
+            match op {
+                Op::Gate(g) => forward_gates.push(g),
+                _ => {
+                    return Err(LowerError::new(
+                        format!(
+                            "Cannot construct adjoint of circuit '{}': contains non-unitary dynamic instruction",
+                            callee
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+
+        let mut adjoint_gates = Vec::with_capacity(forward_gates.len());
+        for gate in forward_gates.iter().rev() {
+            let adj = gate.adjoint().ok_or_else(|| {
+                LowerError::new(
+                    format!(
+                        "Cannot construct adjoint of circuit '{}': contains non-unitary instruction",
+                        callee
+                    ),
+                    span,
+                )
+            })?;
+            adjoint_gates.push(adj);
+        }
+
+        for gate in &adjoint_gates {
+            self.circuit.push_gate(gate.clone());
+        }
+
+        if decl.get_effect() == CircuitEffect::QFree
+            && self.uncompute.is_active()
+            && mutable_quantum_targets.len() == 1
+        {
+            let target_qubits = &mutable_quantum_targets[0];
+            if target_qubits
+                .first()
+                .is_some_and(|&q| self.uncompute.owns_live_ancilla(q))
+            {
+                self.uncompute
+                    .record_qfree_call_producer(target_qubits, adjoint_gates);
+            }
+        }
+
+        Ok(CompileValue::Void)
     }
 
     /// Lowers dot-operator method calls on `Graph`, `Array`, and `QRegister`.
@@ -1409,7 +1616,7 @@ impl Lowerer {
                     "t" => Gate::T(q),
                     _ => Gate::Tdg(q),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "rx" | "ry" | "rz" | "phase" => {
@@ -1422,7 +1629,7 @@ impl Lowerer {
                     "rz" => Gate::Rz(q, angle),
                     _ => Gate::Phase(q, angle),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "cphase" => {
@@ -1435,7 +1642,7 @@ impl Lowerer {
                     ));
                 }
                 let angle = self.expect_float(arguments[2].get_value(), "angle", span)?;
-                self.circuit.push_gate(Gate::CPhase {
+                self.emit_gate(Gate::CPhase {
                     control: reg[i0],
                     target: reg[i1],
                     angle,
@@ -1462,7 +1669,7 @@ impl Lowerer {
                     },
                     _ => Gate::Swap(reg[i0], reg[i1]),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "qft" => {
@@ -1476,6 +1683,7 @@ impl Lowerer {
             "qpe" => {
                 let resolved = self.resolve_args(arguments, &["phase"], span)?;
                 let phase = Self::extract_float(resolved[0].clone().unwrap(), "phase", span)?;
+                self.uncompute.mark_consumed_all(reg);
                 let name = self.allocate_readout_name(binding_hint, "phase_estimation");
                 synthesize_qpe(&mut self.circuit, reg, phase, &name);
                 Ok(CompileValue::ReadoutRef(name))
@@ -1498,12 +1706,14 @@ impl Lowerer {
                     }
                     _ => OracleMode::PhaseOracle,
                 };
+                self.uncompute.mark_consumed_all(reg);
                 let name = self.allocate_readout_name(binding_hint, "bernstein_vazirani");
                 synthesize_bernstein_vazirani(&mut self.circuit, reg, secret, mode, &name)
                     .map_err(|msg| LowerError::new(msg, span))?;
                 Ok(CompileValue::ReadoutRef(name))
             }
             "measureAll" => {
+                self.uncompute.mark_consumed_all(reg);
                 let name = self.allocate_readout_name(binding_hint, "register_measurement");
                 self.circuit.push_readout(Readout::new(
                     name.clone(),
@@ -1583,7 +1793,7 @@ impl Lowerer {
                     "t" => Gate::T(qubit),
                     _ => Gate::Tdg(qubit),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "rx" | "ry" | "rz" | "phase" => {
@@ -1594,7 +1804,7 @@ impl Lowerer {
                     "rz" => Gate::Rz(qubit, angle),
                     _ => Gate::Phase(qubit, angle),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "cx" | "cnot" | "cz" | "swap" => {
@@ -1616,7 +1826,7 @@ impl Lowerer {
                     },
                     _ => Gate::Swap(qubit, other),
                 };
-                self.circuit.push_gate(gate);
+                self.emit_gate(gate);
                 Ok(CompileValue::Void)
             }
             "cphase" => {
@@ -1628,7 +1838,7 @@ impl Lowerer {
                     ));
                 }
                 let angle = self.expect_float(arguments[1].get_value(), "angle", span)?;
-                self.circuit.push_gate(Gate::CPhase {
+                self.emit_gate(Gate::CPhase {
                     control: qubit,
                     target: other,
                     angle,
@@ -1644,7 +1854,7 @@ impl Lowerer {
                         span,
                     ));
                 }
-                self.circuit.push_gate(Gate::Ccx {
+                self.emit_gate(Gate::Ccx {
                     control_a: qubit,
                     control_b: c1,
                     target,
@@ -1657,6 +1867,7 @@ impl Lowerer {
                 Ok(CompileValue::Void)
             }
             "measure" => {
+                self.uncompute.mark_consumed(qubit);
                 let name = self.allocate_readout_name(binding_hint, "qubit_measurement");
                 self.circuit.push_readout(Readout::new(
                     name.clone(),
@@ -2406,6 +2617,7 @@ impl Lowerer {
             .iter()
             .map(Self::matrix_to_amplitudes)
             .collect();
+        self.uncompute.mark_consumed_all(&qubits);
         let name = self.allocate_readout_name(binding_hint, "povm_measurement");
         self.circuit.push_readout(Readout::new(
             name.clone(),

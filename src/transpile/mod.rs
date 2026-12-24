@@ -38,6 +38,12 @@ pub fn transpile_circuit(
     circuit: &Circuit,
     target: &HardwareTarget,
 ) -> Result<TranspileOutcome, String> {
+    if circuit.is_dynamic() {
+        return Err(
+            "Static hardware transpilation cannot flatten dynamic mid-circuit measurement/control-flow ops; emit OpenQASM 3.0 directly or transpile unitary subcircuits".to_string(),
+        );
+    }
+
     // 1. Lower all opaque blocks (StatePrep, UnitaryMatrix) and composite gates to elementary IR.
     let elementary = lower_to_elementary(circuit)?;
 

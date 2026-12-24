@@ -100,16 +100,43 @@ impl Program {
     }
 }
 
+/// Static effect annotation governing permitted quantum operations inside a `circuit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CircuitEffect {
+    /// Default unconstrained circuit (permits arbitrary gates, measurements, and channels).
+    #[default]
+    General,
+    /// Measurement-free and channel-free circuit (strictly unitary).
+    MFree,
+    /// Classical basis-preserving reversible circuit (only `X`, `CX`, `CCX`, `Swap`, and `qfree` calls).
+    QFree,
+}
+
+impl fmt::Display for CircuitEffect {
+    /// Formats a circuit effect annotation in surface `.ql` syntax.
+    ///
+    /// @param f Formatter sink.
+    /// @return Formatting result.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CircuitEffect::General => write!(f, "general"),
+            CircuitEffect::MFree => write!(f, "mfree"),
+            CircuitEffect::QFree => write!(f, "qfree"),
+        }
+    }
+}
+
 /// Formal parameter in a `circuit` declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
     name: String,
     type_annotation: TypeAnnotation,
+    is_const: bool,
     span: Span,
 }
 
 impl Parameter {
-    /// Constructs a formal parameter.
+    /// Constructs a mutable (non-`const`) formal parameter.
     ///
     /// @param name Parameter identifier.
     /// @param type_annotation Declared static type of the parameter.
@@ -119,6 +146,28 @@ impl Parameter {
         Self {
             name,
             type_annotation,
+            is_const: false,
+            span,
+        }
+    }
+
+    /// Constructs a formal parameter with an explicit `const` borrow modifier.
+    ///
+    /// @param name Parameter identifier.
+    /// @param type_annotation Declared static type of the parameter.
+    /// @param is_const Whether the parameter is declared `const` (read-only borrow).
+    /// @param span Source location of the parameter.
+    /// @return An immutable `Parameter`.
+    pub fn with_const(
+        name: String,
+        type_annotation: TypeAnnotation,
+        is_const: bool,
+        span: Span,
+    ) -> Self {
+        Self {
+            name,
+            type_annotation,
+            is_const,
             span,
         }
     }
@@ -137,6 +186,13 @@ impl Parameter {
         &self.type_annotation
     }
 
+    /// Returns `true` if the parameter is annotated `const` (read-only borrow).
+    ///
+    /// @return Whether the parameter is `const`.
+    pub fn is_const(&self) -> bool {
+        self.is_const
+    }
+
     /// Returns the source span of this parameter.
     ///
     /// @return Copy of `Span`.
@@ -149,6 +205,7 @@ impl Parameter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CircuitDecl {
     name: String,
+    effect: CircuitEffect,
     parameters: Vec<Parameter>,
     return_type: TypeAnnotation,
     body: Vec<Statement>,
@@ -156,7 +213,7 @@ pub struct CircuitDecl {
 }
 
 impl CircuitDecl {
-    /// Constructs a new circuit declaration node.
+    /// Constructs a new `General` circuit declaration node.
     ///
     /// @param name Circuit identifier.
     /// @param parameters Formal parameter list.
@@ -171,8 +228,36 @@ impl CircuitDecl {
         body: Vec<Statement>,
         span: Span,
     ) -> Self {
+        Self::with_effect(
+            name,
+            CircuitEffect::General,
+            parameters,
+            return_type,
+            body,
+            span,
+        )
+    }
+
+    /// Constructs a new circuit declaration node with an explicit `CircuitEffect`.
+    ///
+    /// @param name Circuit identifier.
+    /// @param effect Static effect qualifier (`General`, `MFree`, or `QFree`).
+    /// @param parameters Formal parameter list.
+    /// @param return_type Declared return type (defaults to `Void` if omitted).
+    /// @param body Ordered statements forming the circuit body.
+    /// @param span Source span covering the declaration.
+    /// @return An immutable `CircuitDecl`.
+    pub fn with_effect(
+        name: String,
+        effect: CircuitEffect,
+        parameters: Vec<Parameter>,
+        return_type: TypeAnnotation,
+        body: Vec<Statement>,
+        span: Span,
+    ) -> Self {
         Self {
             name,
+            effect,
             parameters,
             return_type,
             body,
@@ -185,6 +270,13 @@ impl CircuitDecl {
     /// @return Circuit identifier slice.
     pub fn get_name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns the circuit's declared effect qualifier.
+    ///
+    /// @return Copy of `CircuitEffect`.
+    pub fn get_effect(&self) -> CircuitEffect {
+        self.effect
     }
 
     /// Returns the formal parameters.
@@ -413,6 +505,12 @@ pub enum Expr {
         arguments: Vec<CallArgument>,
         span: Span,
     },
+    /// Adjoint (exact unitary inverse) invocation of an `mfree` or `qfree` circuit: `adjoint callee(args...)`
+    AdjointCall {
+        callee: String,
+        arguments: Vec<CallArgument>,
+        span: Span,
+    },
     /// Dot-operator method call: `receiver.method(args...)`
     MethodCall {
         receiver: Box<Expr>,
@@ -443,6 +541,7 @@ impl Expr {
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. }
             | Expr::Call { span, .. }
+            | Expr::AdjointCall { span, .. }
             | Expr::MethodCall { span, .. }
             | Expr::Index { span, .. } => *span,
         }

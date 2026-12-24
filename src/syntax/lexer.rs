@@ -233,6 +233,9 @@ impl<'a> Lexer<'a> {
         let kind = match lexeme {
             "let" => TokenKind::Let,
             "circuit" => TokenKind::Circuit,
+            "qfree" => TokenKind::QFree,
+            "mfree" => TokenKind::MFree,
+            "const" => TokenKind::Const,
             "return" => TokenKind::Return,
             "for" => TokenKind::For,
             "in" => TokenKind::In,
