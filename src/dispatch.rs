@@ -42,6 +42,9 @@ use crate::qit::state::DensityMatrix;
 use crate::simulator::complex::Complex;
 use crate::simulator::sampler::{SimulationReport, DEFAULT_SEED};
 use crate::simulator::statevector::Statevector;
+use crate::transpile::resource::estimate_resources;
+use crate::transpile::target::{HardwareTarget, NativeBasis};
+use crate::transpile::transpile_circuit;
 use crate::{check_source, compile_and_run, compile_and_verify, compile_source};
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -70,6 +73,8 @@ pub fn dispatch_command(args: &[String]) -> Result<String, String> {
         "qecc" => handle_qecc(&args[1..]),
         "metrology" => handle_metrology(&args[1..]),
         "iqp" => handle_iqp(&args[1..]),
+        "transpile" => handle_transpile(&args[1..]),
+        "resources" => handle_resources(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -1535,4 +1540,109 @@ fn escape_json_str(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Handles `transpile --code "<ql>" [--name N] [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--qasm]`.
+///
+/// Synthesizes all opaque unitaries/state-preps, routes via bidirectional SABRE onto the selected
+/// coupling map, translates to the target native basis, and returns either OpenQASM 3.0 (`--qasm`)
+/// or a JSON report with layout, SWAP count, resource metrics, and OpenQASM 3.0.
+///
+/// @param args Arguments following `transpile`.
+/// @return OpenQASM 3.0 or JSON string, or `Err(String)`.
+fn handle_transpile(args: &[String]) -> Result<String, String> {
+    let source = get_flag_value(args, "--code").ok_or_else(|| {
+        "Usage: qlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--qasm]".to_string()
+    })?;
+    let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
+    let target_kind =
+        get_flag_value(args, "--target").unwrap_or_else(|| "all-to-all".to_string());
+    let basis_override = get_flag_value(args, "--basis");
+    let emit_qasm_only = args.iter().any(|a| a == "--qasm");
+
+    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let circuit = compiled.get_optimized_circuit();
+    let target = build_cli_hardware_target(
+        &target_kind,
+        basis_override.as_deref(),
+        circuit.get_num_qubits(),
+    )?;
+
+    let outcome = transpile_circuit(circuit, &target)?;
+    if emit_qasm_only {
+        Ok(emit_openqasm3(outcome.get_circuit()))
+    } else {
+        Ok(outcome.to_json(target.get_name(), target.get_basis().get_name(), true))
+    }
+}
+
+/// Handles `resources --code "<ql>" [--name N] [--target linear|grid|heavy-hex|all-to-all] [--basis ...]`.
+///
+/// Evaluates honest hardware resource metrics (CNOT count, T-count, two-qubit depth, NISQ fidelity)
+/// and Abstraction Cliff warnings without hiding opaque block complexity.
+///
+/// @param args Arguments following `resources`.
+/// @return JSON resource report string or `Err(String)`.
+fn handle_resources(args: &[String]) -> Result<String, String> {
+    let source = get_flag_value(args, "--code").ok_or_else(|| {
+        "Usage: qlang resources <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all]".to_string()
+    })?;
+    let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
+    let target_kind =
+        get_flag_value(args, "--target").unwrap_or_else(|| "heavy-hex".to_string());
+    let basis_override = get_flag_value(args, "--basis");
+
+    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let circuit = compiled.get_optimized_circuit();
+    let target = build_cli_hardware_target(
+        &target_kind,
+        basis_override.as_deref(),
+        circuit.get_num_qubits(),
+    )?;
+
+    let estimate = estimate_resources(circuit, &target, None);
+    Ok(format!(
+        "{{\"circuitName\":\"{}\",\"target\":\"{}\",\"basis\":\"{}\",\"resources\":{}}}",
+        escape_json_str(circuit.get_name()),
+        escape_json_str(target.get_name()),
+        escape_json_str(target.get_basis().get_name()),
+        estimate.to_json()
+    ))
+}
+
+/// Constructs a `HardwareTarget` from CLI `--target` and optional `--basis` flags.
+///
+/// Automatically sizes parametric topologies (`linear`, `grid`, `all-to-all`) to accommodate
+/// `min_qubits` while keeping `heavy-hex` fixed to the 16-qubit IBM Guadalupe patch.
+///
+/// @param target_kind Topology name (`"linear"`, `"grid"`, `"heavy-hex"`, `"all-to-all"`).
+/// @param basis_override Optional `NativeBasis` name override.
+/// @param min_qubits Minimum qubit count required by the compiled circuit.
+/// @return `Ok(HardwareTarget)` or `Err(String)` on unknown topology or basis.
+fn build_cli_hardware_target(
+    target_kind: &str,
+    basis_override: Option<&str>,
+    min_qubits: usize,
+) -> Result<HardwareTarget, String> {
+    let n = min_qubits.max(2);
+    let mut target = match target_kind.to_ascii_lowercase().as_str() {
+        "all-to-all" | "all_to_all" | "ionq" => HardwareTarget::all_to_all(n)?,
+        "linear" | "linear-chain" | "linear_chain" => HardwareTarget::linear_chain(n)?,
+        "grid" | "grid-2d" | "grid_2d" => {
+            let cols = (n as f64).sqrt().ceil() as usize;
+            let rows = n.div_ceil(cols).max(1);
+            HardwareTarget::grid_2d(rows, cols)?
+        }
+        "heavy-hex" | "heavy_hex" | "heavy-hex-small" => HardwareTarget::heavy_hex_small(),
+        other => {
+            return Err(format!(
+                "Unknown --target '{}', expected linear, grid, heavy-hex, or all-to-all",
+                other
+            ));
+        }
+    };
+    if let Some(basis_name) = basis_override {
+        target = target.with_basis(NativeBasis::from_name(basis_name)?);
+    }
+    Ok(target)
 }
