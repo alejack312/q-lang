@@ -7,13 +7,10 @@
  * break-even simulations backed by the native Rust `qlang qecc` engine.
  *
  * @author Ramiro Labs / q-lang contributors
- * @depends node:child_process, node:fs, node:path, node:url
+ * @depends ./runtime.ts
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { invokeQlangJson } from "./runtime.ts";
 
 /**
  * Supported stabilizer code family identifiers.
@@ -243,44 +240,12 @@ export class StabilizerCode {
 }
 
 /**
- * Invokes `qlang qecc` and parses its JSON output.
+ * Invokes `qlang qecc` on the active WASM or native runtime and parses its JSON output.
  *
- * @param args CLI arguments.
- * @param explicitPath Optional executable override path.
+ * @param args Command arguments.
+ * @param explicitPath Optional native executable override path.
  * @return Parsed JSON payload of type `T`.
  */
 function runQeccJson<T>(args: readonly string[], explicitPath?: string): T {
-  const binary = resolveQeccBinary(explicitPath);
-  const stdout = execFileSync(binary, [...args], { encoding: "utf8" });
-  return JSON.parse(stdout) as T;
-}
-
-/**
- * Resolves the native `qlang` binary path.
- *
- * @param explicitPath Optional caller override path.
- * @return Resolved executable path string.
- */
-function resolveQeccBinary(explicitPath?: string): string {
-  if (explicitPath) {
-    return explicitPath;
-  }
-  const envPath = process.env.QLANG_BIN;
-  if (envPath && existsSync(envPath)) {
-    return envPath;
-  }
-  const here = dirname(fileURLToPath(import.meta.url));
-  const repoRoot = resolve(here, "..", "..", "..");
-  const exeName = process.platform === "win32" ? "qlang.exe" : "qlang";
-  for (const candidate of [
-    resolve(repoRoot, "target", "release", exeName),
-    resolve(repoRoot, "target", "debug", exeName),
-  ]) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  throw new Error(
-    `Could not locate '${exeName}'. Run 'cargo build --release' in the q-lang repository root first.`,
-  );
+  return invokeQlangJson<T>(args, explicitPath);
 }

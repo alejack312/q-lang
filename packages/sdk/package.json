@@ -1,10 +1,20 @@
 {
   "name": "@q-lang/sdk",
   "version": "0.1.0",
-  "description": "High-level TypeScript dot-operator SDK backed by the Rust q-lang compiler and statevector simulator.",
+  "description": "High-level browser and Node.js TypeScript dot-operator SDK backed by the q-lang Rust/WebAssembly compiler and simulator.",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./wasm": "./src/wasm.ts",
+    "./q_lang.wasm": "./wasm/q_lang.wasm"
+  },
+  "files": [
+    "src/**/*.ts",
+    "wasm/q_lang.wasm",
+    "demo/index.html"
+  ],
   "scripts": {
     "test": "node --test tests/sdk.test.ts"
   },

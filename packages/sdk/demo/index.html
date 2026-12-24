@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>q-lang Browser Playground (WebAssembly)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --border: #253052;
+      --text: #e6ecff;
+      --muted: #93a4cc;
+      --accent: #6ee7b7;
+      --accent-2: #60a5fa;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: radial-gradient(circle at top right, #162140, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    main { max-width: 980px; margin: 0 auto; display: grid; gap: 1.25rem; }
+    header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.75rem; }
+    h1 { margin: 0; font-size: 1.6rem; letter-spacing: -0.02em; }
+    .badge {
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--accent);
+      font-size: 0.82rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+    }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; }
+    button, select {
+      background: #1c2644;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.45rem 0.85rem;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+    button.primary {
+      background: linear-gradient(135deg, #059669, #2563eb);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    button:hover { filter: brightness(1.1); }
+    textarea {
+      width: 100%;
+      min-height: 230px;
+      background: #0a0f1d;
+      color: #dbeafe;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9rem;
+      line-height: 1.45;
+      resize: vertical;
+    }
+    pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.86rem;
+      line-height: 1.45;
+      color: #d1fae5;
+    }
+    pre.error { color: var(--danger); }
+    .hint { color: var(--muted); font-size: 0.85rem; margin: 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>q-lang Browser Runtime (WebAssembly)</h1>
+      <span id="status" class="badge">Loading q_lang.wasm...</span>
+    </header>
+    <p class="hint">
+      Runs the full Rust compiler, affine no-cloning checker, optimizer, statevector &amp; density-matrix simulator, and OpenQASM 3.0 emitter directly inside your browser via <code>q_lang.wasm</code> with zero backend server.
+    </p>
+
+    <section class="card">
+      <div class="toolbar">
+        <select id="preset" aria-label="Example preset">
+          <option value="walk">Quantum Walk on K4</option>
+          <option value="open">Open Quantum Systems (Noisy Bell + USD POVM)</option>
+          <option value="grover">Grover Search (N = 8)</option>
+          <option value="nocloning">No-Cloning Error Demo</option>
+        </select>
+        <button id="runBtn" class="primary">Run in WebAssembly</button>
+        <button id="verifyBtn">Verify Equivalence</button>
+        <button id="qasmBtn">Emit OpenQASM 3.0</button>
+      </div>
+      <textarea id="editor" spellcheck="false"></textarea>
+    </section>
+
+    <section class="card">
+      <pre id="output">Initializing q_lang.wasm...</pre>
+    </section>
+  </main>
+
+  <script type="module">
+    const PRESETS = {
+      walk: `// Discrete & continuous quantum walk on complete graph K4\nlet g: Graph = Graph.complete(4);\nlet discrete: WalkResult = g.quantumWalk(marked: [3], steps: 2);\nlet continuous: WalkResult = g.continuousQuantumWalk(marked: [2], time: pi);`,
+      open: `// First-class Open Quantum Systems: DensityMatrix, Channel, POVM\nlet depol: Channel = Channel.depolarizing(0.15);\nlet damp: Channel = Channel.amplitudeDamping(0.2);\nlet usd: POVM = POVM.usdZeroVsPlus();\n\nlet bell: DensityMatrix = DensityMatrix.bellPhiPlus();\nlet noisy_dm: DensityMatrix = bell.apply(depol.tensor(damp));\n\nlet q0: Qubit = Qubit();\nlet q1: Qubit = Qubit();\nh(q0);\ncx(q0, q1);\nif (!noisy_dm.isPpt(2, 2)) {\n  depol.apply(q0);\n  damp.apply(q1);\n}\nlet noisy_bell: Measurement = measure(q0, q1);\n\nlet probe: Qubit = Qubit();\nh(probe);\nlet usd_plus: Measurement = probe.measurePovm(usd);`,
+      grover: `// Grover amplitude amplification on 8 items\nlet items: Array<Int> = [0, 1, 2, 3, 4, 5, 6, 7];\nlet found: SearchResult = items.quantumSearch(marked: [5]);`,
+      nocloning: `// Static affine checker catches no-cloning violations at compile time\nlet q: Qubit = Qubit();\nh(q);\ncx(q, q);`,
+    };
+
+    const TEXT_ENCODER = new TextEncoder();
+    const TEXT_DECODER = new TextDecoder("utf-8");
+
+    function encodeFramedArgs(args) {
+      const encoded = args.map((s) => TEXT_ENCODER.encode(s));
+      const total = 4 + encoded.reduce((acc, c) => acc + 4 + c.byteLength, 0);
+      const buf = new Uint8Array(total);
+      const view = new DataView(buf.buffer);
+      view.setUint32(0, encoded.length, true);
+      let off = 4;
+      for (const chunk of encoded) {
+        view.setUint32(off, chunk.byteLength, true);
+        off += 4;
+        buf.set(chunk, off);
+        off += chunk.byteLength;
+      }
+      return buf;
+    }
+
+    function dispatchWasm(exports, args) {
+      const frame = encodeFramedArgs(args);
+      const ptr = exports.qlang_alloc(frame.byteLength);
+      try {
+        new Uint8Array(exports.memory.buffer, ptr, frame.byteLength).set(frame);
+        const status = exports.qlang_dispatch(ptr, frame.byteLength);
+        const out = new Uint8Array(
+          exports.memory.buffer,
+          exports.qlang_result_ptr(),
+          exports.qlang_result_len(),
+        ).slice();
+        const text = TEXT_DECODER.decode(out);
+        if (status !== 0) throw new Error(text);
+        return text;
+      } finally {
+        exports.qlang_dealloc(ptr, frame.byteLength);
+      }
+    }
+
+    const statusEl = document.getElementById("status");
+    const editorEl = document.getElementById("editor");
+    const outputEl = document.getElementById("output");
+    const presetEl = document.getElementById("preset");
+    editorEl.value = PRESETS.open;
+    presetEl.value = "open";
+
+    presetEl.addEventListener("change", () => {
+      editorEl.value = PRESETS[presetEl.value];
+    });
+
+    let wasmExports = null;
+    try {
+      const resp = await fetch("../wasm/q_lang.wasm");
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      wasmExports = instance.exports;
+      const ver = TEXT_DECODER.decode(
+        new Uint8Array(
+          wasmExports.memory.buffer,
+          wasmExports.qlang_version_ptr(),
+          wasmExports.qlang_version_len(),
+        ),
+      );
+      statusEl.textContent = `q_lang.wasm v${ver} ready (${(bytes.byteLength / 1024).toFixed(0)} KB)`;
+      runAction(["eval", "--code", editorEl.value]);
+    } catch (err) {
+      statusEl.textContent = "Failed to load q_lang.wasm";
+      outputEl.className = "error";
+      outputEl.textContent = String(err) + "\n\nServe packages/sdk over HTTP (e.g., `npx serve packages/sdk`) to load .wasm in a browser.";
+    }
+
+    function runAction(args) {
+      if (!wasmExports) return;
+      const t0 = performance.now();
+      try {
+        const result = dispatchWasm(wasmExports, args);
+        const dt = (performance.now() - t0).toFixed(2);
+        outputEl.className = "";
+        outputEl.textContent = `${result}\n\n[Executed in-browser via q_lang.wasm in ${dt} ms]`;
+      } catch (err) {
+        outputEl.className = "error";
+        outputEl.textContent = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    document.getElementById("runBtn").addEventListener("click", () => {
+      runAction(["eval", "--code", editorEl.value]);
+    });
+    document.getElementById("verifyBtn").addEventListener("click", () => {
+      runAction(["verify", "--code", editorEl.value]);
+    });
+    document.getElementById("qasmBtn").addEventListener("click", () => {
+      runAction(["qasm", "--code", editorEl.value]);
+    });
+  </script>
+</body>
+</html>

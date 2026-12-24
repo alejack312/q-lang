@@ -9,6 +9,7 @@ readme = "README.md"
 [lib]
 name = "q_lang"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "qlang"

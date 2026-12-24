@@ -1,20 +1,17 @@
 /**
  * High-level TypeScript SDK for `q-lang` exposing dot-operator quantum algorithms.
  *
- * Lets TypeScript web and Node.js applications construct immutable `Graph`,
+ * Lets browser and Node.js applications construct immutable `Graph`,
  * `QuantumSpace`, and `QuantumRegister` objects and invoke compiled quantum
- * walks, Grover search, and phase estimation via ergonomic dot notation
- * (`graph.quantumWalk(...)`) backed by the native Rust `qlang` compiler and
- * contiguous statevector simulator.
+ * walks, Grover search, phase estimation, open quantum systems, MBQC, QCrypt,
+ * QECC, and Quantum Metrology via ergonomic dot notation (`graph.quantumWalk(...)`)
+ * backed directly by the in-process `q_lang.wasm` WebAssembly runtime (with
+ * optional native CLI fallback in Node.js).
  *
  * @author Ramiro Labs / q-lang contributors
- * @depends node:child_process, node:fs, node:path, node:url
+ * @depends ./algorithms.ts, ./mbqc.ts, ./runtime.ts
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   runBernsteinVazirani,
   runMaxCutAdiabaticFromEdges,
@@ -24,6 +21,7 @@ import {
   type MaxCutOutcome,
 } from "./algorithms.ts";
 import { synthesizeGraphStateFromEdges, type GraphStateOutcome } from "./mbqc.ts";
+import { invokeQlang, invokeQlangJson } from "./runtime.ts";
 
 /** Default shot count used when a caller omits `shots`. */
 const DEFAULT_SHOTS = 1024;
@@ -554,79 +552,69 @@ export function quantumSpace<T>(items: readonly T[]): QuantumSpace<T> {
 }
 
 /**
- * Compiles and executes raw `.ql` source code on the native Rust `qlang` simulator.
+ * Differential optimization verification summary returned by `verifySource`.
+ */
+export interface VerificationOutcome {
+  readonly name: string;
+  readonly verified: boolean;
+  readonly fidelity: number;
+  readonly gatesBefore: number;
+  readonly gatesAfter: number;
+  readonly depthBefore: number;
+  readonly depthAfter: number;
+}
+
+/**
+ * Compiles and executes raw `.ql` source code on the active WebAssembly or native `qlang` runtime.
  *
  * @param source Valid `.ql` source text.
- * @param options Optional shot count, RNG seed, and binary path override.
+ * @param options Optional shot count, RNG seed, and native binary path override.
  * @return Parsed `SimulationOutput`.
- * @throws Error if the compiler rejects the source or the CLI binary cannot be located.
+ * @throws Error if compilation fails or no runtime is initialized in a browser.
  */
 export function executeSource(source: string, options?: RunOptions): SimulationOutput {
-  const binary = resolveBinaryPath(options?.binaryPath);
   const shots = options?.shots ?? DEFAULT_SHOTS;
   const seed = options?.seed ?? DEFAULT_SEED;
-  const raw = execFileSync(
-    binary,
+  return invokeQlangJson<SimulationOutput>(
     ["eval", "--code", source, "--shots", String(shots), "--seed", String(seed), "--json"],
-    { encoding: "utf8" },
+    options?.binaryPath,
   );
-  return JSON.parse(raw) as SimulationOutput;
 }
 
 /**
  * Compiles `.ql` source code into optimized OpenQASM 3.0.
  *
  * @param source Valid `.ql` source text.
- * @param binaryPath Optional override path to the `qlang` executable.
+ * @param binaryPath Optional override path to the native `qlang` executable.
  * @return OpenQASM 3.0 source string.
  * @throws Error if compilation fails.
  */
 export function compileToOpenQasm(source: string, binaryPath?: string): string {
-  const binary = resolveBinaryPath(binaryPath);
-  return execFileSync(binary, ["qasm", "--code", source], { encoding: "utf8" });
+  return invokeQlang(["qasm", "--code", source], binaryPath);
 }
 
 /**
  * Runs static syntax, type, and no-cloning verification on `.ql` source code.
  *
  * @param source `.ql` source text to check.
- * @param binaryPath Optional override path to the `qlang` executable.
+ * @param binaryPath Optional override path to the native `qlang` executable.
  * @throws Error with compiler diagnostics if the source violates type or no-cloning rules.
  */
 export function checkSource(source: string, binaryPath?: string): void {
-  const binary = resolveBinaryPath(binaryPath);
-  execFileSync(binary, ["check", "--code", source], { encoding: "utf8" });
+  invokeQlang(["check", "--code", source], binaryPath);
 }
 
 /**
- * Locates the compiled Rust `qlang` executable across explicit overrides, release, and debug paths.
+ * Compiles `.ql` source code and differentially verifies unoptimized vs. optimized state fidelity.
  *
- * @param explicitPath Optional caller-provided executable path.
- * @return Resolved path to the `qlang` binary.
- * @throws Error if no built binary is found.
+ * @param source Valid `.ql` source text (unitary or noisy open quantum system).
+ * @param binaryPath Optional override path to the native `qlang` executable.
+ * @return `VerificationOutcome` reporting fidelity and before/after gate/depth metrics.
  */
-function resolveBinaryPath(explicitPath?: string): string {
-  if (explicitPath) {
-    return explicitPath;
-  }
-  const envPath = process.env.QLANG_BIN;
-  if (envPath && existsSync(envPath)) {
-    return envPath;
-  }
-  const here = dirname(fileURLToPath(import.meta.url));
-  const repoRoot = resolve(here, "..", "..", "..");
-  const exeName = process.platform === "win32" ? "qlang.exe" : "qlang";
-  const candidates = [
-    resolve(repoRoot, "target", "release", exeName),
-    resolve(repoRoot, "target", "debug", exeName),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  throw new Error(
-    `Could not locate '${exeName}'. Run 'cargo build --release' in the q-lang repository root first.`,
+export function verifySource(source: string, binaryPath?: string): VerificationOutcome {
+  return invokeQlangJson<VerificationOutcome>(
+    ["verify", "--code", source, "--json"],
+    binaryPath,
   );
 }
 
@@ -715,3 +703,20 @@ export {
   type PhaseInferenceOptions,
   type PhaseInferenceOutcome,
 } from "./metrology.ts";
+
+export {
+  getActiveBackend,
+  getWasmRuntime,
+  initWasm,
+  initWasmSync,
+  setBackend,
+  type ActiveBackendKind,
+  type QlangBackend,
+} from "./runtime.ts";
+
+export {
+  encodeFramedArgs,
+  QlangWasmRuntime,
+  type QlangWasmExports,
+  type WasmSource,
+} from "./wasm.ts";

@@ -6,13 +6,10 @@
  * and `runVubqcVerification` backed by the native Rust `qlang mbqc` engine.
  *
  * @author Ramiro Labs / q-lang contributors
- * @depends node:child_process, node:fs, node:path, node:url
+ * @depends ./runtime.ts
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { invokeQlangJson } from "./runtime.ts";
 
 /**
  * Single verified stabilizer generator $K_u = X_u \bigotimes_{v \in N(u)} Z_v$ for a graph state.
@@ -252,44 +249,12 @@ export function synthesizeGraphStateFromEdges(
 }
 
 /**
- * Executes a `qlang mbqc` command and parses its JSON output.
+ * Executes a `qlang mbqc` command on the active WASM or native runtime and parses its JSON output.
  *
- * @param args CLI arguments passed to `qlang`.
- * @param explicitPath Optional executable override path.
+ * @param args Arguments passed to `qlang`.
+ * @param explicitPath Optional native executable override path.
  * @return Parsed JSON payload of type `T`.
  */
 function runMbqcJson<T>(args: readonly string[], explicitPath?: string): T {
-  const binary = resolveMbqcBinary(explicitPath);
-  const stdout = execFileSync(binary, [...args], { encoding: "utf8" });
-  return JSON.parse(stdout) as T;
-}
-
-/**
- * Resolves the compiled native `qlang` binary path.
- *
- * @param explicitPath Optional caller override path.
- * @return Resolved path string.
- */
-function resolveMbqcBinary(explicitPath?: string): string {
-  if (explicitPath) {
-    return explicitPath;
-  }
-  const envPath = process.env.QLANG_BIN;
-  if (envPath && existsSync(envPath)) {
-    return envPath;
-  }
-  const here = dirname(fileURLToPath(import.meta.url));
-  const repoRoot = resolve(here, "..", "..", "..");
-  const exeName = process.platform === "win32" ? "qlang.exe" : "qlang";
-  for (const candidate of [
-    resolve(repoRoot, "target", "release", exeName),
-    resolve(repoRoot, "target", "debug", exeName),
-  ]) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  throw new Error(
-    `Could not locate '${exeName}'. Run 'cargo build --release' in the q-lang repository root first.`,
-  );
+  return invokeQlangJson<T>(args, explicitPath);
 }

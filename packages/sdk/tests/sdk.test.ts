@@ -10,7 +10,10 @@
  */
 
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   analyzeCqSecrecy,
   bb84KeyRates,
@@ -20,7 +23,9 @@ import {
   DensityMatrix,
   evaluateBlochQfim,
   executeSource,
+  getActiveBackend,
   Graph,
+  initWasm,
   MbqcPattern,
   QuantumChannel,
   QuantumRegister,
@@ -32,8 +37,10 @@ import {
   runSuperdenseCoding,
   runTeleportation,
   runVubqcVerification,
+  setBackend,
   StabilizerCode,
   unambiguousStateDiscrimination,
+  verifySource,
 } from "../src/index.ts";
 
 test("Graph.complete(4).quantumWalk amplifies marked vertex to exact 25/36", () => {
@@ -412,4 +419,44 @@ test("first-class .ql open quantum systems syntax runs noisy circuits, POVMs, an
       ),
     /NoCloningViolation/,
   );
+});
+
+test("initWasm runs @q-lang/sdk purely in WebAssembly with native CLI parity and zero static node imports", async () => {
+  const runtime = await initWasm();
+  assert.equal(runtime.kind, "wasm");
+  assert.equal(runtime.getVersion(), "0.1.0");
+  assert.equal(getActiveBackend(), "wasm");
+
+  setBackend("wasm");
+  const walkWasm = Graph.complete(4).quantumWalk({ marked: [3], steps: 2, shots: 512, seed: 7 });
+  const verifyWasm = verifySource(
+    "let q: Qubit = Qubit(); h(q); h(q); x(q); let m: Measurement = measure(q);",
+  );
+  assert.equal(verifyWasm.verified, true);
+  assert.ok(Math.abs(verifyWasm.fidelity - 1.0) < 1e-10);
+  assert.equal(verifyWasm.gatesBefore, 3);
+  assert.equal(verifyWasm.gatesAfter, 1);
+
+  // Confirm exact parity between in-process WebAssembly and native CLI backend.
+  setBackend("native");
+  const walkNative = Graph.complete(4).quantumWalk({ marked: [3], steps: 2, shots: 512, seed: 7 });
+  setBackend("auto");
+
+  assert.equal(walkWasm.mostLikelyVertex, walkNative.mostLikelyVertex);
+  assert.ok(
+    Math.abs(walkWasm.markedSuccessProbability - walkNative.markedSuccessProbability) < 1e-10,
+  );
+  assert.equal(walkWasm.openQasm3, walkNative.openQasm3);
+
+  // Guard browser compatibility: no static `from "node:...` imports anywhere in packages/sdk/src/.
+  const here = dirname(fileURLToPath(import.meta.url));
+  const srcDir = resolve(here, "..", "src");
+  for (const file of readdirSync(srcDir).filter((f) => f.endsWith(".ts"))) {
+    const text = readFileSync(resolve(srcDir, file), "utf8");
+    assert.equal(
+      /from\s+["']node:/.test(text),
+      false,
+      `packages/sdk/src/${file} must not contain static node:* imports so browsers can bundle it`,
+    );
+  }
 });

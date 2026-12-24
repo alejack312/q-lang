@@ -15,6 +15,7 @@ pub mod algorithms;
 pub mod codegen;
 pub mod crypto;
 pub mod desugar;
+pub mod dispatch;
 pub mod ir;
 pub mod mbqc;
 pub mod metrology;
@@ -24,6 +25,7 @@ pub mod qit;
 pub mod semantics;
 pub mod simulator;
 pub mod syntax;
+pub mod wasm;
 
 use crate::codegen::qasm::emit_openqasm3;
 use crate::codegen::typescript::emit_typescript_bindings;

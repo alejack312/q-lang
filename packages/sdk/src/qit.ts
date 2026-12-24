@@ -9,13 +9,10 @@
  * nonlocality, and Unambiguous State Discrimination POVMs.
  *
  * @author Ramiro Labs / q-lang contributors
- * @depends node:child_process, node:fs, node:path, node:url
+ * @depends ./runtime.ts
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { invokeQlangJson } from "./runtime.ts";
 
 /**
  * Serialized complex matrix payload `[re, im]` in row-major order.
@@ -450,46 +447,12 @@ export function unambiguousStateDiscrimination(binaryPath?: string): UsdResult {
 }
 
 /**
- * Executes a `qlang qit` command and parses its JSON output.
+ * Executes a `qlang qit` command on the active WASM or native runtime and parses its JSON output.
  *
- * @param args CLI arguments passed to `qlang`.
- * @param explicitPath Optional executable override path.
+ * @param args Arguments passed to `qlang`.
+ * @param explicitPath Optional native executable override path.
  * @return Parsed JSON payload of type `T`.
- * @throws Error if the executable is missing or returns non-zero status.
  */
 function runQitJson<T>(args: readonly string[], explicitPath?: string): T {
-  const binary = resolveQitBinary(explicitPath);
-  const stdout = execFileSync(binary, [...args], { encoding: "utf8" });
-  return JSON.parse(stdout) as T;
-}
-
-/**
- * Resolves the compiled native `qlang` binary path.
- *
- * @param explicitPath Optional caller override path.
- * @return Resolved path string.
- * @throws Error if no binary exists.
- */
-function resolveQitBinary(explicitPath?: string): string {
-  if (explicitPath) {
-    return explicitPath;
-  }
-  const envPath = process.env.QLANG_BIN;
-  if (envPath && existsSync(envPath)) {
-    return envPath;
-  }
-  const here = dirname(fileURLToPath(import.meta.url));
-  const repoRoot = resolve(here, "..", "..", "..");
-  const exeName = process.platform === "win32" ? "qlang.exe" : "qlang";
-  for (const candidate of [
-    resolve(repoRoot, "target", "release", exeName),
-    resolve(repoRoot, "target", "debug", exeName),
-  ]) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  throw new Error(
-    `Could not locate '${exeName}'. Run 'cargo build --release' in the q-lang repository root first.`,
-  );
+  return invokeQlangJson<T>(args, explicitPath);
 }

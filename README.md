@@ -72,7 +72,8 @@
 - `src/qecc/` (`stabilizer`): Quantum Error Correction stabilizer engine from Sorbonne QIT `QM5 QECC.pdf` — 3-qubit bit-flip and phase-flip codes, 5-qubit perfect `[[5,1,3]]` code, 7-qubit Steane `[[7,1,3]]` CSS code, and 9-qubit Shor `[[9,1,3]]` concatenated code, featuring exact Knill–Laflamme condition verification, projective continuous-rotation error discretization, syndrome recovery, OpenQASM 3.0 encoding circuits, and i.i.d. noisy channel break-even simulation.
 - `src/metrology/` (`fisher`): Quantum Metrology module from Sorbonne MU4PY223 (`FisherSummary.pdf` & `QuantumMetrologyTheory.pdf`) — discrete Classical Fisher Information (CFI), Symmetric Logarithmic Derivative (SLD) eigensolver, general mixed-state Quantum Fisher Information & multi-parameter QFIM, Quantum Cramér–Rao Bound (QCRB), Standard Quantum Limit ($n$) vs. Heisenberg Limit ($n^2$) noisy scaling, and Frequentist MLE + Bayesian posterior phase estimation.
 - `src/codegen/` (`qasm`, `typescript`): Emits `OPENQASM 3.0;` with `stdgates.inc` and strictly typed `.ts` bindings.
-- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`, `StabilizerCode`, `runAdiabaticGrover`, `runShorFactor`, `runTeleportation`, `runSuperdenseCoding`, `runBb84`, `bb84KeyRates`, `analyzeCqSecrecy`, `compareSqlVsHeisenberg`, `evaluateBlochQfim`, `runPhaseInference`) backed by the native `qlang` CLI binary.
+- `src/dispatch.rs` & `src/wasm.rs`: Platform-independent command dispatcher and zero-dependency `wasm32-unknown-unknown` linear-memory C-ABI (`qlang_alloc`, `qlang_dealloc`, `qlang_dispatch`, `qlang_result_ptr`, `qlang_result_len`), compiling the entire `q-lang` compiler, simulators, and QIT/MBQC/QCrypt/QECC/Metrology engines into a self-contained ~780 KB `q_lang.wasm` module (`packages/sdk/wasm/q_lang.wasm`).
+- `packages/sdk/`: Zero-dependency, browser-compatible TypeScript dot-operator library (zero static `node:*` imports; runs directly in browsers via `await initWasm()` and in Node.js via automatic in-process WebAssembly with optional native CLI fallback) exposing `Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`, `StabilizerCode`, `runAdiabaticGrover`, `runShorFactor`, `runTeleportation`, `runSuperdenseCoding`, `runBb84`, `bb84KeyRates`, `analyzeCqSecrecy`, `compareSqlVsHeisenberg`, `evaluateBlochQfim`, `runPhaseInference`, `verifySource`, `initWasm`, and `packages/sdk/demo/index.html`.
 
 ### Data Structures & Performance Optimizations
 
@@ -173,9 +174,15 @@
 - `test_open_system_affine_no_cloning_and_cptp_safety`: Proves static rejection of `UseAfterMeasure` after `measurePovm`, `NoCloningViolation` on duplicate multi-qubit channel targets, and lowering rejection of non-CPTP channels in circuits.
 - `test_optimizer_channel_barriers_differential_verify_and_qasm`: Proves the optimizer preserves non-unitary channel barriers while simplifying commuting gates around them, passes noisy differential verification with unit fidelity, and emits OpenQASM 3.0 `pragma qlang.channel` / `pragma qlang.povm`.
 
+### WebAssembly Dispatch & C-ABI Suite (`tests/wasm_dispatch_tests.rs`)
+
+- `test_wasm_argument_framing_roundtrip_and_truncation`: Proves length-prefixed binary argument framing round-trips multiline UTF-8 `.ql` source and rejects truncated frames.
+- `test_wasm_framed_dispatch_across_subsystems`: Proves in-memory framed dispatch executes noisy `.ql` programs, differential `verify --json`, and QIT channels without filesystem access.
+- `test_wasm_c_abi_exports_success_and_error_paths`: Exercises `qlang_alloc`, `qlang_dispatch`, `qlang_result_ptr`, `qlang_result_len`, `qlang_dealloc`, and `qlang_version_*` across both success and `NoCloningViolation` error paths.
+
 ### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
 
-- Verifies all 26 end-to-end TypeScript tests across Quantum Walks, Grover Search, QPE, no-cloning checks, first-class `.ql` open quantum systems (`DensityMatrix`, `Channel`, `POVM`, noisy circuits), `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, `analyzeCqSecrecy()`, `StabilizerCode` QECC, `compareSqlVsHeisenberg()`, `evaluateBlochQfim()`, and `runPhaseInference()`.
+- Verifies all 27 end-to-end TypeScript tests running in-process on `q_lang.wasm` (with native CLI parity verification and a static browser-compatibility check confirming zero `node:*` imports in `packages/sdk/src/`) across Quantum Walks, Grover Search, QPE, no-cloning checks, first-class `.ql` open quantum systems (`DensityMatrix`, `Channel`, `POVM`, noisy circuits), `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, `analyzeCqSecrecy()`, `StabilizerCode` QECC, `compareSqlVsHeisenberg()`, `evaluateBlochQfim()`, `runPhaseInference()`, `verifySource()`, and `initWasm()`.
 
 ## How to Build, Run, and Test
 
@@ -184,11 +191,13 @@
 - Rust (`rustc` and `cargo` 1.75+)
 - Node.js 22.6+ / 24+ (for native TypeScript SDK execution with zero npm installs)
 
-### Build the Compiler & Simulator
+### Build the Compiler, Native Simulator & WebAssembly (`wasm32`) Module
 
 ```powershell
 cd C:\Users\cuqui\.gemini\antigravity\scratch\q-lang
 cargo build --release
+cargo build --lib --release --target wasm32-unknown-unknown
+Copy-Item target\wasm32-unknown-unknown\release\q_lang.wasm packages\sdk\wasm\q_lang.wasm -Force
 ```
 
 ### Run All Tests (Rust + TypeScript SDK)
@@ -222,10 +231,13 @@ node --test tests\sdk.test.ts
 .\target\release\qlang.exe emit-ts examples\quantum_walk.ql
 ```
 
-### Use in TypeScript
+### Use in TypeScript (Browser WebAssembly & Node.js)
 
 ```ts
-import { Graph, quantumSpace, QuantumRegister } from "./packages/sdk/src/index.ts";
+import { Graph, initWasm, quantumSpace, QuantumRegister } from "./packages/sdk/src/index.ts";
+
+// In browsers, initialize q_lang.wasm once (in Node.js, q_lang.wasm auto-loads on first call):
+await initWasm();
 
 const walk = Graph.complete(4).quantumWalk({ marked: [3], steps: 2 });
 console.log("Marked vertex probability:", walk.markedSuccessProbability); // 0.694444...
