@@ -69,8 +69,9 @@
 - `src/mbqc/` (`graph_state`, `calculus`, `simulator`, `blind`): Measurement-Based Quantum Computing engine implementing graph-state synthesis (`Graph.toGraphState()`, `Graph.brickwork(rows, cols)`), Pauli stabilizer generator verification ($K_u = X_u \bigotimes_{v \in N(u)} Z_v$), Danos–Kashefi–Panangaden Measurement Calculus (`N`, `E`, `M`, `X`, `Z`), definiteness checking (`D0`–`D3`), NEMC standardization, causal flow synthesis/verification (`OpenGraph`), branch-complete strong-determinism simulation across all $2^m$ branches, UBQC Protocol 1 (correctness + information-theoretic blindness), and VUBQC trap-and-dummy verification.
 - `src/algorithms/` (`adiabatic`, `bernstein_vazirani`, `shor`): High-level quantum algorithms from Sorbonne QAlg Lectures 1 & 3 — Adiabatic MaxCut (`Graph.maxCutAdiabatic`, compiled into pure elementary 2nd-order Suzuki–Trotter gates + symmetry-sector spectral gap analyzer), 2D Adiabatic Grover (linear and Roland–Cerf local schedule), single-query Bernstein–Vazirani (`QRegister.bernsteinVazirani`, phase and bit-oracle kickback modes), and Shor's quantum order-finding + continued-fractions integer factoring.
 - `src/crypto/` (`protocols`, `bb84`): Quantum Cryptography primitives from Sorbonne QIT Note 04 & QCrypt Notes 02–05 — 4-branch verified Quantum Teleportation + deferred-measurement OpenQASM 3.0 export, Superdense Coding, full prepare-and-measure BB84 QKD (sifting, parameter estimation, Devetak–Winter $1 - 2h_2(Q)$ & intercept-resend rates, finite-size Hoeffding/leftover-hash bounds, and 2-universal Toeplitz privacy amplification), and classical–quantum (cq) state Holevo $\chi$ + trace-distance secrecy analysis.
+- `src/qecc/` (`stabilizer`): Quantum Error Correction stabilizer engine from Sorbonne QIT `QM5 QECC.pdf` — 3-qubit bit-flip and phase-flip codes, 5-qubit perfect `[[5,1,3]]` code, 7-qubit Steane `[[7,1,3]]` CSS code, and 9-qubit Shor `[[9,1,3]]` concatenated code, featuring exact Knill–Laflamme condition verification, projective continuous-rotation error discretization, syndrome recovery, OpenQASM 3.0 encoding circuits, and i.i.d. noisy channel break-even simulation.
 - `src/codegen/` (`qasm`, `typescript`): Emits `OPENQASM 3.0;` with `stdgates.inc` and strictly typed `.ts` bindings.
-- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`, `runAdiabaticGrover`, `runShorFactor`, `runTeleportation`, `runSuperdenseCoding`, `runBb84`, `bb84KeyRates`, `analyzeCqSecrecy`) backed by the native `qlang` CLI binary.
+- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`, `StabilizerCode`, `runAdiabaticGrover`, `runShorFactor`, `runTeleportation`, `runSuperdenseCoding`, `runBb84`, `bb84KeyRates`, `analyzeCqSecrecy`) backed by the native `qlang` CLI binary.
 
 ### Data Structures & Performance Optimizations
 
@@ -149,9 +150,16 @@
 - `test_devetak_winter_and_intercept_resend_formulas`: Proves the exact Shor–Preskill threshold ($Q^* \approx 11.00\%$) and the QCrypt Lecture 3 intercept-resend rate $1 - h_2(r/4) - r/2$.
 - `test_cq_state_holevo_and_secrecy_trace_distance`: Proves exact Holevo $\chi$ and trace-distance secrecy $D(\rho_{XE}, \omega_X \otimes \rho_E)$ on perfectly secret, fully leaked, and non-orthogonal $|0\rangle / |+\rangle$ ensembles.
 
+### Quantum Error Correction Suite (`tests/qecc_stabilizer_codes_tests.rs`)
+
+- `test_knill_laflamme_conditions_all_five_codes`: Proves $P E_i^\dagger E_j P = \alpha_{ij} P$ across all correctable single-qubit error pairs for `BitFlip3` (16), `PhaseFlip3` (16), `Perfect5` (256), `Steane7` (484), and `Shor9` (784).
+- `test_exhaustive_single_qubit_pauli_recovery_all_five_codes`: Exhaustively injects every single-qubit Pauli error ($X, Y, Z$) on every physical qubit of all 5 codes and verifies recovered logical fidelity $1.0$.
+- `test_continuous_rotation_error_discretization`: Proves continuous single-qubit rotations $R_x(0.8)R_z(1.1)$ discretize cleanly across stabilizer syndrome subspaces with unit fidelity on every branch.
+- `test_noisy_channel_break_even_advantage`: Proves logical error suppression $p_L < p$ under bit-flip ($p_L \approx 0.028$ at $p = 0.10$), phase-flip, and depolarizing noise ($p = 0.03$).
+
 ### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
 
-- Verifies all 21 end-to-end TypeScript tests across Quantum Walks, Grover Search, QPE, no-cloning checks, `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, and `analyzeCqSecrecy()`.
+- Verifies all 23 end-to-end TypeScript tests across Quantum Walks, Grover Search, QPE, no-cloning checks, `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, `analyzeCqSecrecy()`, and `StabilizerCode` QECC recovery, discretization, and noise suppression.
 
 ## How to Build, Run, and Test
 

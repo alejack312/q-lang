@@ -18,6 +18,7 @@ pub mod desugar;
 pub mod ir;
 pub mod mbqc;
 pub mod optimize;
+pub mod qecc;
 pub mod qit;
 pub mod semantics;
 pub mod simulator;

@@ -25,9 +25,10 @@ use q_lang::ir::graph::Graph;
 use q_lang::mbqc::blind::{run_ubqc_protocol1, run_vubqc_verification};
 use q_lang::mbqc::calculus::{OpenGraph, Pattern};
 use q_lang::mbqc::graph_state::{
-    build_graph_state_circuit, stabilizer_generators, verify_graph_state_stabilizers,
+    build_graph_state_circuit, stabilizer_generators, verify_graph_state_stabilizers, PauliOp,
 };
 use q_lang::mbqc::simulator::verify_strong_determinism;
+use q_lang::qecc::stabilizer::{CodeFamily, NoiseModel, StabilizerCode};
 use q_lang::qit::channel::{Povm, QuantumChannel};
 use q_lang::qit::state::DensityMatrix;
 use q_lang::simulator::complex::Complex;
@@ -63,6 +64,7 @@ fn main() {
         "mbqc" => handle_mbqc(&args[1..]),
         "alg" => handle_alg(&args[1..]),
         "crypto" => handle_crypto(&args[1..]),
+        "qecc" => handle_qecc(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -89,7 +91,8 @@ fn print_usage() {
          \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\
          \tqlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]\n\
          \tqlang alg <maxcut|adiabatic-grover|bv|shor> [flags]\n\
-         \tqlang crypto <teleport|superdense|bb84|key-rate|cq-secrecy> [flags]"
+         \tqlang crypto <teleport|superdense|bb84|key-rate|cq-secrecy> [flags]\n\
+         \tqlang qecc <inspect|recover|discretize|noise> [flags]"
     );
 }
 
@@ -1183,6 +1186,140 @@ fn handle_crypto_cq_secrecy(args: &[String]) -> Result<(), String> {
         mode,
         report.get_holevo_chi(),
         report.get_secrecy_trace_distance()
+    );
+    Ok(())
+}
+
+/// Dispatches `qlang qecc` subcommands for stabilizer codes, Knill–Laflamme, recovery, and noisy channels.
+///
+/// @param args Arguments following `qecc`.
+/// @return `Ok(())` or `Err(String)`.
+fn handle_qecc(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: qlang qecc <inspect|recover|discretize|noise> [flags]".to_string());
+    }
+    match args[0].as_str() {
+        "inspect" => handle_qecc_inspect(&args[1..]),
+        "recover" => handle_qecc_recover(&args[1..]),
+        "discretize" => handle_qecc_discretize(&args[1..]),
+        "noise" => handle_qecc_noise(&args[1..]),
+        other => Err(format!("Unknown qecc subcommand '{}'", other)),
+    }
+}
+
+/// Inspects a stabilizer code's parameters, generators, logical operators, Knill–Laflamme proof, and OpenQASM 3.0.
+///
+/// @param args Flag `--code <bit_flip_3|phase_flip_3|perfect_5|steane_7|shor_9>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_qecc_inspect(args: &[String]) -> Result<(), String> {
+    let code_name = get_flag_value(args, "--code").ok_or("Missing --code flag")?;
+    let code = StabilizerCode::new(CodeFamily::from_name(&code_name)?);
+    let kl_pairs = code.verify_knill_laflamme()?;
+    let gens_json: Vec<String> = code
+        .get_generators()
+        .iter()
+        .map(|g| format!("\"{}\"", g.to_compact_label()))
+        .collect();
+    let qasm = code.emit_encoding_qasm();
+    println!(
+        "{{\"code\":\"{}\",\"numPhysical\":{},\"distance\":{},\"logicalX\":\"{}\",\"logicalZ\":\"{}\",\"knillLaflammeVerified\":true,\"knillLaflammePairsChecked\":{},\"generators\":[{}],\"encodingOpenQasm3\":\"{}\"}}",
+        code.get_family().get_name(),
+        code.get_num_physical(),
+        code.get_distance(),
+        code.get_logical_x().to_compact_label(),
+        code.get_logical_z().to_compact_label(),
+        kl_pairs,
+        gens_json.join(","),
+        escape_cli_json(&qasm)
+    );
+    Ok(())
+}
+
+/// Injects a single-qubit Pauli error (`X`, `Y`, `Z`) on `--qubit` and performs syndrome recovery.
+///
+/// @param args Flags `--code`, `--qubit`, `--error <I|X|Y|Z>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_qecc_recover(args: &[String]) -> Result<(), String> {
+    let code_name = get_flag_value(args, "--code").ok_or("Missing --code flag")?;
+    let qubit = get_flag_usize(args, "--qubit")?.unwrap_or(0);
+    let err_str = get_flag_value(args, "--error").unwrap_or_else(|| "X".to_string());
+    let op = match err_str.as_str() {
+        "I" => PauliOp::I,
+        "X" => PauliOp::X,
+        "Y" => PauliOp::Y,
+        "Z" => PauliOp::Z,
+        other => return Err(format!("Unknown Pauli error '{}', expected I, X, Y, or Z", other)),
+    };
+    let code = StabilizerCode::new(CodeFamily::from_name(&code_name)?);
+    let report = code.inject_and_recover_pauli(
+        Complex::new(0.6, 0.0),
+        Complex::new(0.0, 0.8),
+        qubit,
+        op,
+    )?;
+    println!(
+        "{{\"code\":\"{}\",\"error\":\"{}\",\"syndromeBits\":{},\"recovery\":\"{}\",\"recoveredFidelity\":{:.12}}}",
+        report.get_code_name(),
+        report.get_error_label(),
+        report.get_syndrome_bits(),
+        report.get_recovery_label(),
+        report.get_recovered_fidelity()
+    );
+    Ok(())
+}
+
+/// Demonstrates discretization and recovery of a continuous rotation $R_x(\theta_x) R_z(\theta_z)$ on `--qubit`.
+///
+/// @param args Flags `--code`, `--qubit`, `--rx`, `--rz`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_qecc_discretize(args: &[String]) -> Result<(), String> {
+    let code_name = get_flag_value(args, "--code").ok_or("Missing --code flag")?;
+    let qubit = get_flag_usize(args, "--qubit")?.unwrap_or(0);
+    let rx = get_flag_f64(args, "--rx")?.unwrap_or(0.7);
+    let rz = get_flag_f64(args, "--rz")?.unwrap_or(0.9);
+    let code = StabilizerCode::new(CodeFamily::from_name(&code_name)?);
+    let report = code.correct_continuous_rotation(
+        Complex::new(0.6, 0.0),
+        Complex::new(0.0, 0.8),
+        qubit,
+        rx,
+        rz,
+    )?;
+    println!(
+        "{{\"code\":\"{}\",\"qubit\":{},\"branchesObserved\":{},\"totalProbability\":{:.10},\"minBranchFidelity\":{:.12}}}",
+        report.get_code_name(),
+        report.get_qubit(),
+        report.get_branches_observed(),
+        report.get_total_probability(),
+        report.get_min_branch_fidelity()
+    );
+    Ok(())
+}
+
+/// Evaluates logical vs. physical error rate under i.i.d. single-qubit noise channels.
+///
+/// @param args Flags `--code`, `--noise <bit_flip|phase_flip|depolarizing>`, `--p <f64>`, `--trials <M>`, `--seed <S>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_qecc_noise(args: &[String]) -> Result<(), String> {
+    let code_name = get_flag_value(args, "--code").ok_or("Missing --code flag")?;
+    let noise_name = get_flag_value(args, "--noise").unwrap_or_else(|| "depolarizing".to_string());
+    let physical_p = get_flag_f64(args, "--p")?.unwrap_or(0.05);
+    let trials = get_flag_usize(args, "--trials")?.unwrap_or(5000);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let code = StabilizerCode::new(CodeFamily::from_name(&code_name)?);
+    let noise = NoiseModel::from_name(&noise_name)?;
+    let report = code.simulate_noisy_channel(noise, physical_p, trials, seed)?;
+    println!(
+        "{{\"code\":\"{}\",\"noise\":\"{}\",\"physicalErrorRate\":{:.8},\"numTrials\":{},\"logicalSuccessRate\":{:.8},\"logicalErrorRate\":{:.8},\"unencodedFidelity\":{:.8},\"hasQeccAdvantage\":{}}}",
+        report.get_code_name(),
+        noise_name,
+        report.get_physical_error_rate(),
+        report.get_num_trials(),
+        report.get_logical_success_rate(),
+        report.get_logical_error_rate(),
+        report.get_unencoded_fidelity(),
+        report.has_qecc_advantage()
     );
     Ok(())
 }

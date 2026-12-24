@@ -689,3 +689,14 @@ export {
   type TeleportationOptions,
   type TeleportationOutcome,
 } from "./crypto.ts";
+
+export {
+  StabilizerCode,
+  type CodeFamilyName,
+  type CodeInspection,
+  type ContinuousDiscretizationOutcome,
+  type ErrorRecoveryOutcome,
+  type NoiseChannelName,
+  type NoisyChannelOptions,
+  type NoisyChannelOutcome,
+} from "./qecc.ts";

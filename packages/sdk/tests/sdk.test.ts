@@ -27,6 +27,7 @@ import {
   runSuperdenseCoding,
   runTeleportation,
   runVubqcVerification,
+  StabilizerCode,
   unambiguousStateDiscrimination,
 } from "../src/index.ts";
 
@@ -289,4 +290,45 @@ test("bb84KeyRates and analyzeCqSecrecy match Devetak-Winter and Holevo bounds",
   const leaked = analyzeCqSecrecy("leaked");
   assert.ok(Math.abs(leaked.holevoChi - 1.0) < 1e-8);
   assert.ok(Math.abs(leaked.secrecyTraceDistance - 0.5) < 1e-8);
+});
+
+test("StabilizerCode verifies Knill-Laflamme and recovers arbitrary Pauli errors across 5-, 7-, and 9-qubit codes", () => {
+  const p5 = StabilizerCode.perfect5();
+  const info5 = p5.inspect();
+  assert.equal(info5.numPhysical, 5);
+  assert.equal(info5.distance, 3);
+  assert.equal(info5.knillLaflammeVerified, true);
+  assert.equal(info5.knillLaflammePairsChecked, 256);
+
+  const rec5 = p5.recoverPauli(2, "Y");
+  assert.ok(Math.abs(rec5.recoveredFidelity - 1.0) < 1e-8);
+
+  const rec7 = StabilizerCode.steane7().recoverPauli(5, "Z");
+  assert.ok(Math.abs(rec7.recoveredFidelity - 1.0) < 1e-8);
+
+  const rec9 = StabilizerCode.shor9().recoverPauli(7, "Y");
+  assert.ok(Math.abs(rec9.recoveredFidelity - 1.0) < 1e-8);
+});
+
+test("StabilizerCode discretizes continuous rotations and achieves noisy-channel break-even advantage", () => {
+  const disc = StabilizerCode.perfect5().correctContinuousRotation(1, 0.8, 1.1);
+  assert.ok(disc.branchesObserved >= 2);
+  assert.ok(Math.abs(disc.minBranchFidelity - 1.0) < 1e-8);
+
+  const bfNoise = StabilizerCode.bitFlip3().simulateNoise({
+    noise: "bit_flip",
+    physicalErrorRate: 0.1,
+    trials: 4000,
+    seed: 42,
+  });
+  assert.equal(bfNoise.hasQeccAdvantage, true);
+  assert.ok(bfNoise.logicalErrorRate < 0.05);
+
+  const depolNoise = StabilizerCode.steane7().simulateNoise({
+    noise: "depolarizing",
+    physicalErrorRate: 0.03,
+    trials: 4000,
+    seed: 42,
+  });
+  assert.equal(depolNoise.hasQeccAdvantage, true);
 });
