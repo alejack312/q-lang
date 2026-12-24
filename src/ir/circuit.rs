@@ -1,0 +1,366 @@
+//! Core Quantum Intermediate Representation (IR) for `q-lang`.
+//!
+//! All high-level `.ql` surface constructs (dot-operator quantum walks, Grover
+//! search, QFT, QPE, loops, and user `circuit`s) desugar into a flat, explicit
+//! `Circuit` over dense integer `QubitId` slots. Optimization passes, the
+//! statevector simulator, differential verification, and OpenQASM/TypeScript
+//! code generators all consume this single canonical IR.
+//!
+//! @author Ramiro Labs / q-lang contributors
+//! @depends std::fmt
+
+use std::fmt;
+
+/// Zero-based index identifying a physical/logical qubit inside a compiled `Circuit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct QubitId(usize);
+
+impl QubitId {
+    /// Constructs a `QubitId` from a zero-based index.
+    ///
+    /// @param index Zero-based qubit slot index.
+    /// @return Immutable `QubitId`.
+    pub fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Returns the underlying zero-based qubit slot index.
+    ///
+    /// @return Qubit slot index.
+    pub fn get_index(self) -> usize {
+        self.0
+    }
+}
+
+impl fmt::Display for QubitId {
+    /// Formats a qubit identifier as `q[index]`.
+    ///
+    /// @param f Formatter sink.
+    /// @return Formatting result.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "q[{}]", self.0)
+    }
+}
+
+/// Complex amplitude pair `(re, im)` stored in IR unitary blocks and state preparations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Amplitude {
+    real: f64,
+    imag: f64,
+}
+
+impl Amplitude {
+    /// Constructs a complex amplitude from real and imaginary parts.
+    ///
+    /// @param real Real component.
+    /// @param imag Imaginary component.
+    /// @return Immutable `Amplitude`.
+    pub fn new(real: f64, imag: f64) -> Self {
+        Self { real, imag }
+    }
+
+    /// Returns the real component.
+    ///
+    /// @return Real part `f64`.
+    pub fn get_real(self) -> f64 {
+        self.real
+    }
+
+    /// Returns the imaginary component.
+    ///
+    /// @return Imaginary part `f64`.
+    pub fn get_imag(self) -> f64 {
+        self.imag
+    }
+}
+
+/// Unitary quantum gate or synthesized unitary operator in the Core Quantum IR.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gate {
+    /// Hadamard gate $H$.
+    H(QubitId),
+    /// Pauli-X (NOT) gate.
+    X(QubitId),
+    /// Pauli-Y gate.
+    Y(QubitId),
+    /// Pauli-Z gate.
+    Z(QubitId),
+    /// Phase gate $S = \text{diag}(1, i)$.
+    S(QubitId),
+    /// Inverse phase gate $S^\dagger = \text{diag}(1, -i)$.
+    Sdg(QubitId),
+    /// $\pi/8$ gate $T = \text{diag}(1, e^{i\pi/4})$.
+    T(QubitId),
+    /// Inverse $T$ gate $T^\dagger = \text{diag}(1, e^{-i\pi/4})$.
+    Tdg(QubitId),
+    /// X-axis rotation $R_x(\theta) = e^{-i\theta X/2}$ (angle in radians).
+    Rx(QubitId, f64),
+    /// Y-axis rotation $R_y(\theta) = e^{-i\theta Y/2}$ (angle in radians).
+    Ry(QubitId, f64),
+    /// Z-axis rotation $R_z(\theta) = e^{-i\theta Z/2}$ (angle in radians).
+    Rz(QubitId, f64),
+    /// Diagonal phase gate $P(\theta) = \text{diag}(1, e^{i\theta})$ (angle in radians).
+    Phase(QubitId, f64),
+    /// Controlled-NOT gate.
+    Cx { control: QubitId, target: QubitId },
+    /// Controlled-Z gate.
+    Cz { control: QubitId, target: QubitId },
+    /// Controlled phase gate $CP(\theta)$ applying $e^{i\theta}$ to $|11\rangle$.
+    CPhase {
+        control: QubitId,
+        target: QubitId,
+        angle: f64,
+    },
+    /// Two-qubit SWAP gate.
+    Swap(QubitId, QubitId),
+    /// Doubly-controlled NOT (Toffoli) gate.
+    Ccx {
+        control_a: QubitId,
+        control_b: QubitId,
+        target: QubitId,
+    },
+    /// Exact state preparation replacing amplitudes on `qubits` (used for irregular graph walks).
+    StatePrep {
+        label: String,
+        qubits: Vec<QubitId>,
+        amplitudes: Vec<Amplitude>,
+    },
+    /// Synthesized dense unitary operator acting on `qubits` (row-major $2^k \times 2^k$ matrix).
+    UnitaryMatrix {
+        label: String,
+        qubits: Vec<QubitId>,
+        dimension: usize,
+        entries: Vec<Amplitude>,
+    },
+}
+
+impl Gate {
+    /// Returns the list of `QubitId`s touched by this gate.
+    ///
+    /// @return Vector of qubit identifiers read or modified by this gate.
+    pub fn get_qubits(&self) -> Vec<QubitId> {
+        match self {
+            Gate::H(q)
+            | Gate::X(q)
+            | Gate::Y(q)
+            | Gate::Z(q)
+            | Gate::S(q)
+            | Gate::Sdg(q)
+            | Gate::T(q)
+            | Gate::Tdg(q)
+            | Gate::Rx(q, _)
+            | Gate::Ry(q, _)
+            | Gate::Rz(q, _)
+            | Gate::Phase(q, _) => vec![*q],
+            Gate::Cx { control, target }
+            | Gate::Cz { control, target }
+            | Gate::CPhase {
+                control, target, ..
+            } => vec![*control, *target],
+            Gate::Swap(a, b) => vec![*a, *b],
+            Gate::Ccx {
+                control_a,
+                control_b,
+                target,
+            } => vec![*control_a, *control_b, *target],
+            Gate::StatePrep { qubits, .. } | Gate::UnitaryMatrix { qubits, .. } => qubits.clone(),
+        }
+    }
+}
+
+/// High-level semantic classification of a compiled measurement readout.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReadoutKind {
+    /// Raw computational-basis bitstring measurement.
+    Bitstring,
+    /// Graph quantum walk readout over vertex qubits (marginalizing coin qubits if present).
+    GraphWalk {
+        num_vertices: usize,
+        marked_vertices: Vec<usize>,
+        algorithm: String,
+    },
+    /// Grover quantum search readout over item indices.
+    QuantumSearch {
+        num_items: usize,
+        marked_indices: Vec<usize>,
+        iterations: usize,
+    },
+    /// Quantum Phase Estimation readout decoding measured bits into $\phi \in [0, 1)$.
+    PhaseEstimation {
+        precision_qubits: usize,
+        expected_phase: f64,
+    },
+}
+
+/// Named measurement record produced by a compiled `.ql` program.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Readout {
+    name: String,
+    qubits: Vec<QubitId>,
+    kind: ReadoutKind,
+}
+
+impl Readout {
+    /// Constructs a new named readout specification.
+    ///
+    /// @param name Binding or label associated with this measurement output.
+    /// @param qubits Ordered qubits read out (index 0 is LSB or vertex bit 0 per convention).
+    /// @param kind High-level interpretation of the measured qubits.
+    /// @return Immutable `Readout`.
+    pub fn new(name: impl Into<String>, qubits: Vec<QubitId>, kind: ReadoutKind) -> Self {
+        Self {
+            name: name.into(),
+            qubits,
+            kind,
+        }
+    }
+
+    /// Returns the readout binding name.
+    ///
+    /// @return Readout name slice.
+    pub fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the measured qubit slice.
+    ///
+    /// @return Slice of `QubitId`.
+    pub fn get_qubits(&self) -> &[QubitId] {
+        &self.qubits
+    }
+
+    /// Returns the high-level semantic kind of this readout.
+    ///
+    /// @return Reference to `ReadoutKind`.
+    pub fn get_kind(&self) -> &ReadoutKind {
+        &self.kind
+    }
+}
+
+/// Sequential Core Quantum IR representation of a compiled `.ql` program or sub-circuit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Circuit {
+    name: String,
+    num_qubits: usize,
+    gates: Vec<Gate>,
+    readouts: Vec<Readout>,
+}
+
+impl Circuit {
+    /// Constructs a new empty `Circuit`.
+    ///
+    /// @param name Logical circuit or program name.
+    /// @return Empty `Circuit` with zero allocated qubits.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            num_qubits: 0,
+            gates: Vec::new(),
+            readouts: Vec::new(),
+        }
+    }
+
+    /// Constructs a `Circuit` from explicit components (used by optimization passes).
+    ///
+    /// @param name Logical circuit name.
+    /// @param num_qubits Total allocated qubit count.
+    /// @param gates Ordered gate sequence.
+    /// @param readouts Declared measurement readouts.
+    /// @return Constructed `Circuit`.
+    pub fn from_parts(
+        name: impl Into<String>,
+        num_qubits: usize,
+        gates: Vec<Gate>,
+        readouts: Vec<Readout>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            num_qubits,
+            gates,
+            readouts,
+        }
+    }
+
+    /// Allocates one fresh qubit initialized to $|0\rangle$ and returns its `QubitId`.
+    ///
+    /// @return Newly allocated `QubitId`.
+    pub fn allocate_qubit(&mut self) -> QubitId {
+        let id = QubitId::new(self.num_qubits);
+        self.num_qubits += 1;
+        id
+    }
+
+    /// Allocates `count` contiguous fresh qubits initialized to $|0\rangle$.
+    ///
+    /// @param count Number of qubits to allocate.
+    /// @return Vector of `QubitId`s in allocation order.
+    pub fn allocate_register(&mut self, count: usize) -> Vec<QubitId> {
+        (0..count).map(|_| self.allocate_qubit()).collect()
+    }
+
+    /// Appends a single `Gate` to the circuit.
+    ///
+    /// @param gate Quantum gate instruction to emit.
+    pub fn push_gate(&mut self, gate: Gate) {
+        self.gates.push(gate);
+    }
+
+    /// Registers a named measurement readout on a subset of allocated qubits.
+    ///
+    /// @param readout Measurement descriptor.
+    pub fn push_readout(&mut self, readout: Readout) {
+        self.readouts.push(readout);
+    }
+
+    /// Returns the circuit name.
+    ///
+    /// @return Name slice.
+    pub fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the total number of allocated qubits.
+    ///
+    /// @return Qubit count.
+    pub fn get_num_qubits(&self) -> usize {
+        self.num_qubits
+    }
+
+    /// Returns an immutable slice of all gates in execution order.
+    ///
+    /// @return Slice of `Gate`.
+    pub fn get_gates(&self) -> &[Gate] {
+        &self.gates
+    }
+
+    /// Returns an immutable slice of all registered measurement readouts.
+    ///
+    /// @return Slice of `Readout`.
+    pub fn get_readouts(&self) -> &[Readout] {
+        &self.readouts
+    }
+
+    /// Computes the circuit depth (longest dependency chain over qubits).
+    ///
+    /// @return Circuit depth in gate layers.
+    pub fn compute_depth(&self) -> usize {
+        let mut layer = vec![0usize; self.num_qubits];
+        let mut max_depth = 0usize;
+        for gate in &self.gates {
+            let qubits = gate.get_qubits();
+            let start_layer = qubits
+                .iter()
+                .map(|q| layer[q.get_index()])
+                .max()
+                .unwrap_or(0);
+            let next_layer = start_layer + 1;
+            for q in qubits {
+                layer[q.get_index()] = next_layer;
+            }
+            if next_layer > max_depth {
+                max_depth = next_layer;
+            }
+        }
+        max_depth
+    }
+}

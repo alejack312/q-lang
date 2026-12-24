@@ -1,0 +1,397 @@
+//! Abstract Syntax Tree (AST) definitions for the `.ql` surface language.
+//!
+//! Mirrors the PLAI surface-AST separation: ergonomic TypeScript/Java-style
+//! constructs (dot-operator algorithm calls, named arguments, `for` loops,
+//! `circuit` declarations) are represented cleanly here before static type
+//! checking and desugaring into the Core Quantum IR.
+//!
+//! @author Ramiro Labs / q-lang contributors
+//! @depends syntax::span
+
+use crate::syntax::span::Span;
+use std::fmt;
+
+/// Static type annotations recognized in `.ql` source code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeAnnotation {
+    Int,
+    Float,
+    Bool,
+    String,
+    Graph,
+    Qubit,
+    QRegister,
+    Measurement,
+    WalkResult,
+    SearchResult,
+    PhaseResult,
+    Void,
+    Array(Box<TypeAnnotation>),
+}
+
+impl fmt::Display for TypeAnnotation {
+    /// Formats a type annotation in surface `.ql` syntax.
+    ///
+    /// @param f Formatter sink.
+    /// @return Formatting result.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TypeAnnotation::Int => write!(f, "Int"),
+            TypeAnnotation::Float => write!(f, "Float"),
+            TypeAnnotation::Bool => write!(f, "Bool"),
+            TypeAnnotation::String => write!(f, "String"),
+            TypeAnnotation::Graph => write!(f, "Graph"),
+            TypeAnnotation::Qubit => write!(f, "Qubit"),
+            TypeAnnotation::QRegister => write!(f, "QRegister"),
+            TypeAnnotation::Measurement => write!(f, "Measurement"),
+            TypeAnnotation::WalkResult => write!(f, "WalkResult"),
+            TypeAnnotation::SearchResult => write!(f, "SearchResult"),
+            TypeAnnotation::PhaseResult => write!(f, "PhaseResult"),
+            TypeAnnotation::Void => write!(f, "Void"),
+            TypeAnnotation::Array(inner) => write!(f, "Array<{}>", inner),
+        }
+    }
+}
+
+/// Top-level compiled `.ql` program consisting of circuit definitions and statements.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    circuits: Vec<CircuitDecl>,
+    statements: Vec<Statement>,
+}
+
+impl Program {
+    /// Constructs a new `Program` AST root.
+    ///
+    /// @param circuits Reusable `circuit` declarations defined in the file.
+    /// @param statements Top-level executable statements.
+    /// @return An immutable `Program`.
+    pub fn new(circuits: Vec<CircuitDecl>, statements: Vec<Statement>) -> Self {
+        Self {
+            circuits,
+            statements,
+        }
+    }
+
+    /// Returns a slice of all top-level circuit declarations.
+    ///
+    /// @return Slice of `CircuitDecl`.
+    pub fn get_circuits(&self) -> &[CircuitDecl] {
+        &self.circuits
+    }
+
+    /// Returns a slice of all top-level executable statements.
+    ///
+    /// @return Slice of `Statement`.
+    pub fn get_statements(&self) -> &[Statement] {
+        &self.statements
+    }
+}
+
+/// Formal parameter in a `circuit` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parameter {
+    name: String,
+    type_annotation: TypeAnnotation,
+    span: Span,
+}
+
+impl Parameter {
+    /// Constructs a formal parameter.
+    ///
+    /// @param name Parameter identifier.
+    /// @param type_annotation Declared static type of the parameter.
+    /// @param span Source location of the parameter.
+    /// @return An immutable `Parameter`.
+    pub fn new(name: String, type_annotation: TypeAnnotation, span: Span) -> Self {
+        Self {
+            name,
+            type_annotation,
+            span,
+        }
+    }
+
+    /// Returns the parameter identifier.
+    ///
+    /// @return Parameter name slice.
+    pub fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the declared type annotation.
+    ///
+    /// @return Reference to `TypeAnnotation`.
+    pub fn get_type_annotation(&self) -> &TypeAnnotation {
+        &self.type_annotation
+    }
+
+    /// Returns the source span of this parameter.
+    ///
+    /// @return Copy of `Span`.
+    pub fn get_span(&self) -> Span {
+        self.span
+    }
+}
+
+/// Reusable parameterized quantum circuit declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CircuitDecl {
+    name: String,
+    parameters: Vec<Parameter>,
+    return_type: TypeAnnotation,
+    body: Vec<Statement>,
+    span: Span,
+}
+
+impl CircuitDecl {
+    /// Constructs a new circuit declaration node.
+    ///
+    /// @param name Circuit identifier.
+    /// @param parameters Formal parameter list.
+    /// @param return_type Declared return type (defaults to `Void` if omitted).
+    /// @param body Ordered statements forming the circuit body.
+    /// @param span Source span covering the declaration.
+    /// @return An immutable `CircuitDecl`.
+    pub fn new(
+        name: String,
+        parameters: Vec<Parameter>,
+        return_type: TypeAnnotation,
+        body: Vec<Statement>,
+        span: Span,
+    ) -> Self {
+        Self {
+            name,
+            parameters,
+            return_type,
+            body,
+            span,
+        }
+    }
+
+    /// Returns the circuit name.
+    ///
+    /// @return Circuit identifier slice.
+    pub fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the formal parameters.
+    ///
+    /// @return Slice of `Parameter`.
+    pub fn get_parameters(&self) -> &[Parameter] {
+        &self.parameters
+    }
+
+    /// Returns the declared return type.
+    ///
+    /// @return Reference to `TypeAnnotation`.
+    pub fn get_return_type(&self) -> &TypeAnnotation {
+        &self.return_type
+    }
+
+    /// Returns the body statements.
+    ///
+    /// @return Slice of `Statement`.
+    pub fn get_body(&self) -> &[Statement] {
+        &self.body
+    }
+
+    /// Returns the source span of this declaration.
+    ///
+    /// @return Copy of `Span`.
+    pub fn get_span(&self) -> Span {
+        self.span
+    }
+}
+
+/// Statement variants in the `.ql` surface language.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    /// Immutable variable binding: `let name[: Type] = value;`
+    Let {
+        name: String,
+        type_annotation: Option<TypeAnnotation>,
+        value: Expr,
+        span: Span,
+    },
+    /// Bare expression statement (typically a gate call or method invocation).
+    Expression { expr: Expr, span: Span },
+    /// Return statement inside a circuit block.
+    Return { value: Option<Expr>, span: Span },
+    /// Bounded classical loop: `for i in start..end { ... }`
+    ForRange {
+        variable: String,
+        start: Expr,
+        end: Expr,
+        body: Vec<Statement>,
+        span: Span,
+    },
+    /// Classical conditional branch: `if (cond) { ... } else { ... }`
+    If {
+        condition: Expr,
+        then_branch: Vec<Statement>,
+        else_branch: Vec<Statement>,
+        span: Span,
+    },
+}
+
+impl Statement {
+    /// Returns the source span of this statement.
+    ///
+    /// @return Copy of `Span`.
+    pub fn get_span(&self) -> Span {
+        match self {
+            Statement::Let { span, .. }
+            | Statement::Expression { span, .. }
+            | Statement::Return { span, .. }
+            | Statement::ForRange { span, .. }
+            | Statement::If { span, .. } => *span,
+        }
+    }
+}
+
+/// Call argument supporting both positional (`expr`) and named (`label: expr`) syntax.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallArgument {
+    name: Option<String>,
+    value: Expr,
+    span: Span,
+}
+
+impl CallArgument {
+    /// Constructs a call argument.
+    ///
+    /// @param name Optional parameter label for named arguments (e.g., `marked`).
+    /// @param value Argument expression.
+    /// @param span Source span of the argument.
+    /// @return An immutable `CallArgument`.
+    pub fn new(name: Option<String>, value: Expr, span: Span) -> Self {
+        Self { name, value, span }
+    }
+
+    /// Returns the optional argument label.
+    ///
+    /// @return `Some(&str)` if named, `None` if positional.
+    pub fn get_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Returns a reference to the argument expression.
+    ///
+    /// @return Reference to `Expr`.
+    pub fn get_value(&self) -> &Expr {
+        &self.value
+    }
+
+    /// Returns the source span of the argument.
+    ///
+    /// @return Copy of `Span`.
+    pub fn get_span(&self) -> Span {
+        self.span
+    }
+}
+
+/// Unary prefix operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Negate,
+    Not,
+}
+
+/// Binary infix operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    And,
+    Or,
+}
+
+/// Expression variants in the `.ql` surface language.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    IntLiteral {
+        value: i64,
+        span: Span,
+    },
+    FloatLiteral {
+        value: f64,
+        span: Span,
+    },
+    BoolLiteral {
+        value: bool,
+        span: Span,
+    },
+    StringLiteral {
+        value: String,
+        span: Span,
+    },
+    Identifier {
+        name: String,
+        span: Span,
+    },
+    ArrayLiteral {
+        elements: Vec<Expr>,
+        span: Span,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+        span: Span,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        span: Span,
+    },
+    /// Function, gate, constructor, or circuit invocation: `callee(args...)`
+    Call {
+        callee: String,
+        arguments: Vec<CallArgument>,
+        span: Span,
+    },
+    /// Dot-operator method call: `receiver.method(args...)`
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        arguments: Vec<CallArgument>,
+        span: Span,
+    },
+    /// Indexed access: `target[index]`
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
+}
+
+impl Expr {
+    /// Returns the source span of this expression.
+    ///
+    /// @return Copy of `Span`.
+    pub fn get_span(&self) -> Span {
+        match self {
+            Expr::IntLiteral { span, .. }
+            | Expr::FloatLiteral { span, .. }
+            | Expr::BoolLiteral { span, .. }
+            | Expr::StringLiteral { span, .. }
+            | Expr::Identifier { span, .. }
+            | Expr::ArrayLiteral { span, .. }
+            | Expr::Unary { span, .. }
+            | Expr::Binary { span, .. }
+            | Expr::Call { span, .. }
+            | Expr::MethodCall { span, .. }
+            | Expr::Index { span, .. } => *span,
+        }
+    }
+}

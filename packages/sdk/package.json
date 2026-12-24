@@ -1,0 +1,12 @@
+{
+  "name": "@q-lang/sdk",
+  "version": "0.1.0",
+  "description": "High-level TypeScript dot-operator SDK backed by the Rust q-lang compiler and statevector simulator.",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "test": "node --test tests/sdk.test.ts"
+  },
+  "license": "MIT"
+}

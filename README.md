@@ -1,0 +1,175 @@
+# q-lang — A High-Level Open-Source Quantum Programming Language
+
+## Project Details
+
+- **Project Name:** `q-lang` (working title; file extension `.ql`)
+- **Description:** `q-lang` is an open-source, high-level quantum programming language designed with TypeScript and Java ergonomics. Rather than forcing software engineers to hand-wire low-level gate assembly, `q-lang` treats high-level quantum structures and algorithms as first-class dot-operator primitives—such as `graph.quantumWalk(marked: [3], steps: 2)`, `graph.continuousQuantumWalk(marked: [3], time: pi)`, `space.quantumSearch(marked: [5])`, and `reg.qpe(phase: 0.25)`—while still supporting reusable gate-level `circuit` declarations protected by a static **affine no-cloning type checker**. Its zero-dependency Rust compiler lowers `.ql` programs into a canonical Core Quantum IR, optimizes circuits with dependency-aware peephole passes, verifies equivalence differentially, simulates states in a flat contiguous $O(2^n)$ statevector buffer, and emits both **OpenQASM 3.0** and strictly typed **TypeScript** bindings paired with the `@q-lang/sdk` dot-operator API.
+- **Team Members & Contributions:**
+  - Project Lead / Language Architect (Ramiro Labs) — Vision, quantum algorithm requirements, language ergonomics, CSCI 1260 / CSCI 1730 / CS0320 standards alignment.
+  - AI Pair Programmer (Google Antigravity) — Compiler frontend, affine type checker, algorithm synthesis, optimizer, statevector simulator, OpenQASM 3.0 / TypeScript emitters, SDK, and test suites.
+- **Estimated Total Time:** ~3 hours for v0.1.0 design, implementation, verification, and documentation.
+- **Repository Link:** Local open-source repository scaffolded at `C:\Users\cuqui\.gemini\antigravity\scratch\q-lang` (ready for `git remote add origin <your-github-url>` once the final language name is chosen).
+
+## Collaborators & Citations
+
+- **Generative AI Citation:**
+  - Google DeepMind. (2026). *Antigravity* [Agentic AI coding assistant]. https://deepmind.google/
+  - *How it was used:* Assisted with compiler architecture design, Rust implementation of the lexer, recursive-descent parser, affine no-cloning type checker, algorithm synthesis, optimizer, statevector simulator, OpenQASM 3.0 and TypeScript backends, `@q-lang/sdk`, and automated integration/physics tests.
+- **Academic & Textbook References:**
+  - Krishnamurthi, S. (2026). *Programming Languages: Application and Interpretation* (v3.2.5) — Brown CSCI 1730 (surface vs. core language desugaring, static typing, lexical environments).
+  - Brown CSCI 1260 *Compilers* (Fall 2024 / Fall 2026) — multi-pass compilation, constant folding, IR optimization, and differential verification.
+  - Brown CSCI 0320 *Introduction to Software Engineering* — documentation, naming, immutability, and README standards.
+  - Nielsen, M. A., & Chuang, I. L. (2010). *Quantum Computation and Quantum Information* — QFT, QPE, Grover's search, and Barenco multi-controlled gate decompositions.
+  - Childs, A. M., & Goldstone, J. (2004). *Spatial search by quantum walk*. Physical Review A, 70(2), 022314.
+  - Shenvi, N., Kempe, J., & Whaley, K. B. (2003). *Quantum random-walk search algorithm*. Physical Review A, 67(5), 052307.
+  - Barenco, A., et al. (1995). *Elementary gates for quantum computation*. Physical Review A, 52(5), 3457.
+
+## Design Choices
+
+### High-Level Architecture
+
+`q-lang` is implemented as a **zero-dependency Rust compiler and simulator** paired with a **thin TypeScript SDK** (`packages/sdk`). This mirrors modern industry quantum compilers (Microsoft Q# v1+ and IBM Qiskit 2.x), keeping the exponential $O(2^n)$ statevector math free of garbage-collection pauses while exposing an idiomatic dot-operator API to TypeScript web/Node applications.
+
+```text
+  .ql Source ──► syntax (Lexer + Parser → AST)
+                      │
+                      ▼
+                 semantics (Static Types + Affine No-Cloning Checker)
+                      │
+                      ▼
+                 desugar (Constant Folding + Algorithm Synthesis → Core IR)
+                      │
+                      ▼
+                 optimize (Zero-Angle Removal + DAG Peephole Cancellation/Merging)
+                      │
+          ┌───────────┼───────────┬────────────────────┐
+          ▼           ▼           ▼                    ▼
+     OpenQASM 3.0  TypeScript   Statevector         Differential
+      (.qasm)      Bindings    Simulator + PRNG    Equivalence Verifier
+                     (.ts)     (16·2^n bytes)      (|<ψ_raw|ψ_opt>|² = 1)
+```
+
+### Module Relationships
+
+- `src/syntax/` (`span`, `token`, `ast`, `lexer`, `parser`): Single-pass scanner and recursive-descent parser with full operator precedence, dot-operator chaining, and named call arguments (`marked: [3], steps: 2`).
+- `src/semantics/` (`types`, `checker`): Lexical-scope static type checker and **affine ownership analyzer** enforcing the quantum No-Cloning Theorem:
+  - Moving a `Qubit`/`QRegister` (`let b = a;`) consumes `a` and statically forbids reusing `a`.
+  - Multi-qubit gates (`cx(q, q)`, `reg.cx(1, 1)`) and circuit calls reject duplicate quantum operands.
+  - Measurement (`measure(q)`, `reg.measureAll()`, `reg.qpe(...)`) consumes the measured resource and rejects subsequent quantum gates (`UseAfterMeasure`).
+  - Circuit parameter consumption is inferred per-declaration and propagated to callers.
+- `src/ir/` (`graph`, `circuit`): Immutable `Graph` representation (canonical sorted adjacency lists, Laplacian matrix builder, spectral radius estimator) and flat Core Quantum IR (`Circuit`, `Gate`, `QubitId`, `Readout`).
+- `src/desugar/` (`algorithms`, `lower`): Classical partial evaluation (constant folding, bounded `for i in start..end` unrolling, `if` evaluation, `circuit` inlining) and high-level quantum synthesis:
+  - **Discrete-Time Quantum Walk (`Graph.quantumWalk`)**: Shenvi–Kempe–Whaley Grover-coined flip-flop walk on $\mathcal{H}_V \otimes \mathcal{H}_C$.
+  - **Continuous-Time Quantum Walk (`Graph.continuousQuantumWalk`)**: Childs–Goldstone spatial search under $H = \gamma L - \sum_{w \in M} |w\rangle\langle w|$ with exact scaling-and-squaring matrix exponentiation $U(t) = e^{-iHt}$ and spectral-radius default $\gamma = 1 / \lambda_{\max}(L)$.
+  - **Grover's Search (`Array.quantumSearch`)**: Pure elementary-gate synthesis using Barenco's recursive multi-controlled phase decomposition with zero extra ancilla qubits.
+  - **QFT / Inverse QFT / QPE (`QRegister.qft`, `inverseQft`, `qpe`)**: Exact little-endian Hadamard + $CP(\pm \pi / 2^d)$ + bit-reversal `SWAP` synthesis.
+- `src/optimize/` (`passes`): Fixed-point algebraic optimizer performing zero-angle rotation elimination, Clifford folding ($S^2 = Z$, $T^2 = S$), adjacent rotation merging, and dependency-aware self-inverse cancellation across commuting disjoint-qubit gates.
+- `src/simulator/` (`complex`, `statevector`, `sampler`): Contiguous `#[repr(C)]` 16-byte `Complex` statevector simulator using bit-stride loops, SplitMix64 + Xoshiro256++ deterministic shot sampling, and global-phase-invariant differential equivalence verification.
+- `src/codegen/` (`qasm`, `typescript`): Emits `OPENQASM 3.0;` with `stdgates.inc` and strictly typed `.ts` bindings.
+- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`) backed by the native `qlang` CLI binary.
+
+### Data Structures & Performance Optimizations
+
+1. **Contiguous Unboxed Statevector (`Vec<Complex>` with `#[repr(C)]`)**: Stores $2^n$ amplitudes in exactly $16 \cdot 2^n$ contiguous bytes with zero heap indirection per amplitude and zero GC overhead. Single-qubit gates traverse memory with cache-friendly bit-striding (`base += stride`), avoiding temporary matrix allocations.
+2. **Dense Integer `QubitId` Indexing**: Qubits are dense `usize` slots so bit-masks (`1usize << q.get_index()`) resolve in single CPU instructions without hash lookups during simulation.
+3. **Canonical Sorted Adjacency Lists (`Vec<Vec<usize>>`)**: Deduplicates undirected edges via `BTreeSet` on construction and enables $O(\log d)$ binary-search coin-slot lookup (`get_neighbor_slot`) for deterministic flip-flop shift permutation matrices.
+4. **DAG-Aware Peephole Optimization**: Instead of only inspecting physically adjacent gates `i` and `i+1`, the optimizer skips intervening gates on disjoint qubits (which mathematically commute), catching cancellations and rotation merges hidden behind parallel register operations.
+
+## Known Errors, Limitations & Reproduction Steps
+
+1. **Simulator Qubit Safety Cap (22 Qubits):**
+   - *Cause:* Exact statevector simulation requires $16 \cdot 2^n$ bytes of RAM ($22$ qubits $\approx 64\text{ MiB}$; $26$ qubits $\approx 1\text{ GiB}$). Circuits exceeding 22 qubits return a descriptive `SimulationError` rather than triggering an out-of-memory crash.
+   - *Reproduction:* Run `qlang eval --code "let r: QRegister = QRegister(23); let m = r.measureAll();"`. The CLI exits with status 1 and reports the 22-qubit safety cap.
+2. **Opaque Gate Declarations for Synthesized Walk Unitaries in OpenQASM 3.0:**
+   - *Cause:* While Grover's Search, QFT, QPE, and custom circuits emit 100% pure elementary OpenQASM 3.0 gates (`h`, `x`, `cz`, `cp`, `ccx`, `swap`), arbitrary-graph quantum walk steps (`StatePrep` and dense `UnitaryMatrix`) currently emit declared custom OpenQASM 3.0 `gate` signatures with qubit counts rather than KAK/Quantum-Shannon elementary gate decompositions.
+   - *Reproduction:* Run `qlang qasm examples/quantum_walk.ql` and observe `gate dtqw_coin_step_0 a0, a1, a2, a3 { }` declarations alongside the full circuit.
+3. **Static-Only Control Flow:**
+   - *Cause:* `for` loops and `if` branches are evaluated at compile time (classical constant folding). Dynamic mid-circuit measurement branching (`if (measure(q) == 1)`) is not yet supported in v0.1.0 and fails static type checking because `Measurement` is not `Bool`.
+   - *Reproduction:* Run `qlang check --code "let q: Qubit = Qubit(); if (measure(q)) { }"`. Fails cleanly with `TypeMismatch: If condition must be Bool, found Measurement`.
+4. **Non-Power-of-Two Graph Vertex Padding in Discrete Walks:**
+   - *Cause:* When a graph has $N$ vertices or max degree $d_{\max}$ not equal to a power of two (e.g., $K_4$ has $d_{\max} = 3$, padded to 2 coin qubits = 4 slots), invalid coin slots receive identity $+1$ in $C_M$ and $S$ and amplitude $0$ in the initial arc state, keeping probabilities exact while slightly increasing qubit count to $\lceil \log_2 N \rceil + \lceil \log_2 d_{\max} \rceil$.
+
+## Tests
+
+### Rust Integration & Physics Test Suite (`tests/compiler_and_quantum_tests.rs`)
+
+- `test_bell_pair_circuit_exact_entanglement`: Proves custom `circuit` declarations, `Qubit()`, `h`, `cx`, and `measure` produce exact $P(00) = P(11) = 0.5$ and pass differential verification.
+- `test_no_cloning_rejects_duplicate_gate_operand`: Proves `cx(q, q)` is rejected statically with `NoCloningViolation`.
+- `test_no_cloning_rejects_use_after_move`: Proves `let b = a; h(a);` is rejected statically with `NoCloningViolation`.
+- `test_affine_checker_rejects_use_after_measure`: Proves gating a qubit after `measure(q)` fails with `UseAfterMeasure`.
+- `test_no_cloning_rejects_duplicate_register_index`: Proves `reg.cx(1, 1)` fails statically with `NoCloningViolation`.
+- `test_affine_checker_tracks_circuit_consumption`: Proves calling a measuring `circuit` consumes its qubit argument in the caller scope.
+- `test_optimizer_reduces_redundant_gates_and_verifies_equivalence`: Proves `H·H`, `Rz(θ)·Rz(-θ)`, `CX·CX`, and `S·S -> Z` simplify across commuting qubits with verified fidelity $1.000000000000$.
+- `test_discrete_quantum_walk_on_complete_graph_k4`: Proves `Graph.complete(4).quantumWalk(marked: [3], steps: 2)` achieves exact analytical Shenvi–Kempe–Whaley probability $P(3) = 25/36 \approx 69.44\%$.
+- `test_continuous_quantum_walk_childs_goldstone_k4`: Proves `Graph.complete(4).continuousQuantumWalk(marked: [2], time: pi)` achieves exact Childs–Goldstone unit fidelity $P(2) = 1.0000000000$.
+- `test_custom_edge_graph_and_hypercube_walks`: Proves `Graph.fromEdges` and `Graph.hypercube` compile, compose in one program, and preserve statevector norm $\sum |\alpha_i|^2 = 1.0$.
+- `test_grover_search_exact_amplification_2_3_4_qubits`: Proves `Array.quantumSearch` matches exact theoretical Grover probabilities for $N=4$ ($1.0$), $N=8$ ($121/128 = 0.9453125$), and $N=16$ ($> 0.96$, exercising recursive 4-qubit Barenco `MCZ`).
+- `test_qft_inverse_qft_roundtrip`: Proves `QRegister.qft()` followed by `inverseQft()` recovers $|5\rangle$ with probability $1.0$.
+- `test_quantum_phase_estimation_exact_eigenphases`: Proves `QRegister(4).qpe(phase: ...)` recovers exact dyadic eigenphases $0.25$ and $0.375$ with probability $1.0$.
+- `test_for_loop_unrolling_ghz_state`: Proves `for i in 0..2` unrolls into an exact 3-qubit GHZ state ($P(000) = P(111) = 0.5$).
+- `test_openqasm3_and_typescript_codegen`: Proves emitted OpenQASM 3.0 and TypeScript bindings contain valid headers, registers, gates, and typed exports.
+
+### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
+
+- Verifies `Graph.complete(4).quantumWalk(...)`, `Graph.complete(4).continuousQuantumWalk(...)`, `Graph.fromEdges(...)`, `quantumSpace(items).quantumSearch(...)`, `new QuantumRegister(4).qpe(...)`, and static no-cloning error propagation through `checkSource(...)`.
+
+## How to Build, Run, and Test
+
+### Prerequisites
+
+- Rust (`rustc` and `cargo` 1.75+)
+- Node.js 22.6+ / 24+ (for native TypeScript SDK execution with zero npm installs)
+
+### Build the Compiler & Simulator
+
+```powershell
+cd C:\Users\cuqui\.gemini\antigravity\scratch\q-lang
+cargo build --release
+```
+
+### Run All Tests (Rust + TypeScript SDK)
+
+```powershell
+cargo test
+cd packages\sdk
+node --test tests\sdk.test.ts
+```
+
+### Run the CLI on Example `.ql` Programs
+
+```powershell
+# Type-check & verify affine no-cloning safety
+.\target\release\qlang.exe check examples\bell_circuit.ql
+
+# Simulate discrete & continuous quantum walks on K_4
+.\target\release\qlang.exe run examples\quantum_walk.ql
+
+# Simulate Grover's search and QFT/QPE
+.\target\release\qlang.exe run examples\grover_search.ql
+.\target\release\qlang.exe run examples\qft_qpe.ql
+
+# Differentially verify unoptimized vs. optimized statevectors
+.\target\release\qlang.exe verify examples\grover_search.ql
+
+# Emit OpenQASM 3.0 or typed TypeScript bindings
+.\target\release\qlang.exe qasm examples\grover_search.ql
+.\target\release\qlang.exe emit-ts examples\quantum_walk.ql
+```
+
+### Use in TypeScript
+
+```ts
+import { Graph, quantumSpace, QuantumRegister } from "./packages/sdk/src/index.ts";
+
+const walk = Graph.complete(4).quantumWalk({ marked: [3], steps: 2 });
+console.log("Marked vertex probability:", walk.markedSuccessProbability); // 0.694444...
+
+const ctqw = Graph.complete(4).continuousQuantumWalk({ marked: [3], time: Math.PI });
+console.log("Childs-Goldstone probability:", ctqw.markedSuccessProbability); // 1.0
+
+const search = quantumSpace(["A", "B", "C", "D", "E", "F", "G", "H"]).quantumSearch({ marked: [5] });
+console.log("Found:", search.mostLikelyItem); // "F"
+
+const phase = new QuantumRegister(4).qpe({ phase: 0.25 });
+console.log("Estimated phase:", phase.estimatedPhase); // 0.25
+```
