@@ -12,9 +12,13 @@
 //! @depends q_lang, std::env, std::fs, std::path::Path, std::process
 
 use q_lang::ir::circuit::ReadoutKind;
+use q_lang::qit::channel::{Povm, QuantumChannel};
+use q_lang::qit::state::DensityMatrix;
+use q_lang::simulator::complex::Complex;
 use q_lang::simulator::sampler::{SimulationReport, DEFAULT_SEED};
 use q_lang::{check_source, compile_and_run, compile_and_verify, compile_source};
 use std::env;
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::fs;
 use std::path::Path;
 use std::process;
@@ -37,6 +41,7 @@ fn main() {
         "qasm" => handle_qasm(&args[1..]),
         "emit-ts" => handle_emit_ts(&args[1..]),
         "verify" => handle_verify(&args[1..]),
+        "qit" => handle_qit(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -59,7 +64,8 @@ fn print_usage() {
          \tqlang eval --code \"<ql source>\" [--shots N] [--seed S] [--json]\n\
          \tqlang qasm <file.ql | --code \"...\">\n\
          \tqlang emit-ts <file.ql> [--out <file.ts>]\n\
-         \tqlang verify <file.ql>"
+         \tqlang verify <file.ql>\n\
+         \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]"
     );
 }
 
@@ -343,5 +349,242 @@ fn print_human_report(
             outcome.format_bitstring(outcome.get_most_likely_state()),
             outcome.get_most_likely_probability() * 100.0
         );
+    }
+}
+
+/// Dispatches `qlang qit` subcommands for channels, Choi matrices, Stinespring dilations, and state analysis.
+///
+/// @param args Arguments following `qit`.
+/// @return `Ok(())` on success, or `Err(String)` on invalid flags or domain errors.
+fn handle_qit(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: qlang qit <channel|apply|analyze-state|compare|usd> [flags]".to_string());
+    }
+    match args[0].as_str() {
+        "channel" => handle_qit_channel(&args[1..]),
+        "apply" => handle_qit_apply(&args[1..]),
+        "analyze-state" => handle_qit_analyze_state(&args[1..]),
+        "compare" => handle_qit_compare(&args[1..]),
+        "usd" => handle_qit_usd(),
+        other => Err(format!("Unknown qit subcommand '{}'", other)),
+    }
+}
+
+/// Inspects a built-in quantum channel: Choi operator, minimal Stinespring isometry, CPTP & EB flags.
+///
+/// @param args Flags `--kind <name>` and optional `--param <float>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_qit_channel(args: &[String]) -> Result<(), String> {
+    let kind = get_flag_value(args, "--kind").ok_or("Missing --kind flag")?;
+    let param = get_flag_f64(args, "--param")?.unwrap_or(0.0);
+    let channel = build_named_channel(&kind, param)?;
+    let choi = channel.choi_matrix()?;
+    let stinespring = channel.stinespring()?;
+    let kraus_json: Vec<String> = channel
+        .get_kraus_operators()
+        .iter()
+        .map(|k| k.to_json())
+        .collect();
+    let eb_json = match channel.is_entanglement_breaking() {
+        Ok(flag) => flag.to_string(),
+        Err(_) => "null".to_string(),
+    };
+    println!(
+        "{{\"kind\":\"{}\",\"inputDim\":{},\"outputDim\":{},\"krausRank\":{},\"envDim\":{},\"isCompletelyPositive\":{},\"isTracePreserving\":{},\"isCptp\":{},\"isEntanglementBreaking\":{},\"isValidIsometry\":{},\"choi\":{},\"stinespringIsometry\":{},\"krausOperators\":[{}]}}",
+        kind,
+        channel.get_input_dim(),
+        channel.get_output_dim(),
+        channel.kraus_rank()?,
+        stinespring.get_env_dim(),
+        channel.is_completely_positive()?,
+        channel.is_trace_preserving()?,
+        channel.is_cptp()?,
+        eb_json,
+        stinespring.is_valid_isometry(),
+        choi.to_json(),
+        stinespring.get_isometry().to_json(),
+        kraus_json.join(",")
+    );
+    Ok(())
+}
+
+/// Applies a quantum channel via both Kraus form and Stinespring dilation, verifying agreement.
+///
+/// @param args Flags `--kind`, optional `--param`, `--state`, optional `--state-param`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_qit_apply(args: &[String]) -> Result<(), String> {
+    let kind = get_flag_value(args, "--kind").ok_or("Missing --kind flag")?;
+    let param = get_flag_f64(args, "--param")?.unwrap_or(0.0);
+    let state_name = get_flag_value(args, "--state").ok_or("Missing --state flag")?;
+    let state_param = get_flag_f64(args, "--state-param")?.unwrap_or(0.5);
+
+    let channel = build_named_channel(&kind, param)?;
+    let input = build_named_state(&state_name, state_param)?;
+    let out_kraus = channel.apply(&input)?;
+    let stinespring = channel.stinespring()?;
+    let out_stinespring = stinespring.apply(&input)?;
+    let env_state = stinespring.apply_complementary(&input)?;
+    let matches = out_kraus
+        .get_matrix()
+        .approx_eq(out_stinespring.get_matrix(), 1e-10);
+
+    println!(
+        "{{\"output\":{},\"complementary\":{},\"outputPurity\":{:.10},\"outputEntropy\":{:.10},\"stinespringMatchesKraus\":{}}}",
+        out_kraus.get_matrix().to_json(),
+        env_state.get_matrix().to_json(),
+        out_kraus.purity(),
+        out_kraus.von_neumann_entropy()?,
+        matches
+    );
+    Ok(())
+}
+
+/// Analyzes a named quantum state's purity, entropy, PPT, negativity, concurrence, and CHSH value.
+///
+/// @param args Flags `--state <name>` and optional `--param <float>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_qit_analyze_state(args: &[String]) -> Result<(), String> {
+    let state_name = get_flag_value(args, "--state").ok_or("Missing --state flag")?;
+    let param = get_flag_f64(args, "--param")?.unwrap_or(0.5);
+    let state = build_named_state(&state_name, param)?;
+
+    let (ppt_json, neg_json, conc_json, mi_json, ci_json, chsh_json) = if state.get_dim() == 4 {
+        (
+            state.is_ppt(2, 2)?.to_string(),
+            format!("{:.10}", state.negativity(2, 2)?),
+            format!("{:.10}", state.concurrence()?),
+            format!("{:.10}", state.mutual_information(2, 2)?),
+            format!("{:.10}", state.coherent_information(2, 2)?),
+            format!("{:.10}", state.chsh_win_probability()?),
+        )
+    } else {
+        (
+            "null".to_string(),
+            "null".to_string(),
+            "null".to_string(),
+            "null".to_string(),
+            "null".to_string(),
+            "null".to_string(),
+        )
+    };
+
+    println!(
+        "{{\"dim\":{},\"purity\":{:.10},\"vonNeumannEntropy\":{:.10},\"isPpt\":{},\"negativity\":{},\"concurrence\":{},\"mutualInformation\":{},\"coherentInformation\":{},\"chshWinProbability\":{},\"matrix\":{}}}",
+        state.get_dim(),
+        state.purity(),
+        state.von_neumann_entropy()?,
+        ppt_json,
+        neg_json,
+        conc_json,
+        mi_json,
+        ci_json,
+        chsh_json,
+        state.get_matrix().to_json()
+    );
+    Ok(())
+}
+
+/// Compares two named density matrices by trace distance and Uhlmann–Jozsa fidelity.
+///
+/// @param args Flags `--state-a`, `--state-b`, optional `--param-a`, `--param-b`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_qit_compare(args: &[String]) -> Result<(), String> {
+    let name_a = get_flag_value(args, "--state-a").ok_or("Missing --state-a flag")?;
+    let name_b = get_flag_value(args, "--state-b").ok_or("Missing --state-b flag")?;
+    let param_a = get_flag_f64(args, "--param-a")?.unwrap_or(0.5);
+    let param_b = get_flag_f64(args, "--param-b")?.unwrap_or(0.5);
+
+    let rho = build_named_state(&name_a, param_a)?;
+    let sigma = build_named_state(&name_b, param_b)?;
+    let td = rho.trace_distance(&sigma)?;
+    let fid = rho.fidelity(&sigma)?;
+    println!(
+        "{{\"traceDistance\":{:.10},\"fidelity\":{:.10},\"fidelitySquared\":{:.10}}}",
+        td,
+        fid,
+        fid * fid
+    );
+    Ok(())
+}
+
+/// Evaluates the optimal Unambiguous State Discrimination (USD) POVM on $|0\rangle$ and $|+\rangle$.
+///
+/// @return `Ok(())` printing JSON probabilities to stdout, or `Err(String)`.
+fn handle_qit_usd() -> Result<(), String> {
+    let povm = Povm::usd_zero_vs_plus()?;
+    let zero = DensityMatrix::basis(2, 0)?;
+    let plus = DensityMatrix::from_ket(&[
+        Complex::new(FRAC_1_SQRT_2, 0.0),
+        Complex::new(FRAC_1_SQRT_2, 0.0),
+    ])?;
+    let p_zero = povm.probabilities(&zero)?;
+    let p_plus = povm.probabilities(&plus)?;
+    println!(
+        "{{\"onZero\":[{:.10},{:.10},{:.10}],\"onPlus\":[{:.10},{:.10},{:.10}]}}",
+        p_zero[0], p_zero[1], p_zero[2], p_plus[0], p_plus[1], p_plus[2]
+    );
+    Ok(())
+}
+
+/// Instantiates a standard single-qubit channel by name and scalar parameter.
+///
+/// @param kind Channel identifier.
+/// @param param Scalar noise/decay parameter in `[0, 1]`.
+/// @return Constructed `QuantumChannel` or `Err(String)`.
+fn build_named_channel(kind: &str, param: f64) -> Result<QuantumChannel, String> {
+    match kind {
+        "depolarizing" => QuantumChannel::depolarizing(param),
+        "amplitude_damping" => QuantumChannel::amplitude_damping(param),
+        "phase_damping" => QuantumChannel::phase_damping(param),
+        "bit_flip" => QuantumChannel::bit_flip(param),
+        "completely_dephasing" => QuantumChannel::completely_dephasing(2),
+        other => Err(format!("Unknown channel kind '{}'", other)),
+    }
+}
+
+/// Instantiates a canonical 1- or 2-qubit `DensityMatrix` by name.
+///
+/// @param name State identifier (`basis0`, `basis1`, `plus`, `maximally_mixed`, `bell_phi_plus`, `bell_psi_minus`, `werner`).
+/// @param param Optional parameter (visibility $p$ for Werner states).
+/// @return Validated `DensityMatrix` or `Err(String)`.
+fn build_named_state(name: &str, param: f64) -> Result<DensityMatrix, String> {
+    match name {
+        "basis0" => DensityMatrix::basis(2, 0),
+        "basis1" => DensityMatrix::basis(2, 1),
+        "plus" => DensityMatrix::from_ket(&[
+            Complex::new(FRAC_1_SQRT_2, 0.0),
+            Complex::new(FRAC_1_SQRT_2, 0.0),
+        ]),
+        "maximally_mixed" => DensityMatrix::maximally_mixed(2),
+        "bell_phi_plus" => Ok(DensityMatrix::bell_phi_plus()),
+        "bell_psi_minus" => Ok(DensityMatrix::bell_psi_minus()),
+        "werner" => DensityMatrix::werner(param),
+        other => Err(format!("Unknown state '{}'", other)),
+    }
+}
+
+/// Extracts the string value following a named CLI flag `--flag value`.
+///
+/// @param args CLI argument slice.
+/// @param flag Exact flag string (e.g., `"--kind"`).
+/// @return `Some(String)` if found, else `None`.
+fn get_flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
+}
+
+/// Parses an optional floating-point CLI flag value.
+///
+/// @param args CLI argument slice.
+/// @param flag Exact flag string (e.g., `"--param"`).
+/// @return `Ok(Some(f64))` if present, `Ok(None)` if absent, or `Err(String)` on parse failure.
+fn get_flag_f64(args: &[String], flag: &str) -> Result<Option<f64>, String> {
+    match get_flag_value(args, flag) {
+        Some(raw) => raw
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| format!("Invalid float for {}: '{}'", flag, raw)),
+        None => Ok(None),
     }
 }

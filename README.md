@@ -65,8 +65,9 @@
   - **QFT / Inverse QFT / QPE (`QRegister.qft`, `inverseQft`, `qpe`)**: Exact little-endian Hadamard + $CP(\pm \pi / 2^d)$ + bit-reversal `SWAP` synthesis.
 - `src/optimize/` (`passes`): Fixed-point algebraic optimizer performing zero-angle rotation elimination, Clifford folding ($S^2 = Z$, $T^2 = S$), adjacent rotation merging, and dependency-aware self-inverse cancellation across commuting disjoint-qubit gates.
 - `src/simulator/` (`complex`, `statevector`, `sampler`): Contiguous `#[repr(C)]` 16-byte `Complex` statevector simulator using bit-stride loops, SplitMix64 + Xoshiro256++ deterministic shot sampling, and global-phase-invariant differential equivalence verification.
+- `src/qit/` (`matrix`, `state`, `channel`): General Quantum Information Theory core implementing dense complex matrix algebra with Hermitian Jacobi eigendecomposition, `DensityMatrix` (partial trace, canonical purification, von Neumann entropy, mutual/coherent information, trace distance, Uhlmann–Jozsa fidelity, partial transpose / Peres–Horodecki PPT criterion, negativity, Wootters concurrence, and CHSH Bell nonlocality), `QuantumChannel` (Kraus operators, Choi–Jamiołkowski isomorphism, CP/TP and Horodecki entanglement-breaking verification, minimal Stinespring dilation $V$ and complementary channel $\Lambda^c$), `Povm` (optimal USD POVM, Lüders instruments, and quantum-to-classical channel lifting).
 - `src/codegen/` (`qasm`, `typescript`): Emits `OPENQASM 3.0;` with `stdgates.inc` and strictly typed `.ts` bindings.
-- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`) backed by the native `qlang` CLI binary.
+- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`) backed by the native `qlang` CLI binary.
 
 ### Data Structures & Performance Optimizations
 
@@ -109,9 +110,20 @@
 - `test_for_loop_unrolling_ghz_state`: Proves `for i in 0..2` unrolls into an exact 3-qubit GHZ state ($P(000) = P(111) = 0.5$).
 - `test_openqasm3_and_typescript_codegen`: Proves emitted OpenQASM 3.0 and TypeScript bindings contain valid headers, registers, gates, and typed exports.
 
+### General Quantum Information Theory Suite (`tests/qit_channels_and_entanglement_tests.rs`)
+
+- `test_choi_isomorphism_and_kraus_reconstruction`: Proves Choi–Jamiołkowski round-trip reconstructs minimal canonical Kraus operators and matches exact amplitude damping on $|1\rangle\langle 1|$.
+- `test_stinespring_dilation_and_complementary_entropy_equality`: Proves minimal Stinespring isometries satisfy $V^\dagger V = I$, $\operatorname{Tr}_E(V\rho V^\dagger) = \Lambda(\rho)$, and pure-input system/environment entropy equality $S(\Lambda(\rho)) = S(\Lambda^c(\rho))$.
+- `test_transpose_map_choi_is_swap_and_not_completely_positive`: Proves the transpose map's Choi matrix is the SWAP operator (minimum eigenvalue $-1$) and is rejected as non-CP.
+- `test_entanglement_breaking_channels`: Proves the Horodecki–Shor–Ruskai entanglement-breaking threshold on depolarizing channels ($p = 0.25$ vs $p = 0.60$) and completely dephasing channels.
+- `test_purification_recovers_mixed_state`: Proves $\operatorname{Tr}_E(|\Psi_{AE}\rangle\langle\Psi_{AE}|) = \rho$ for mixed density matrices.
+- `test_bell_and_werner_entanglement_and_chsh`: Proves Bell $|\Phi^+\rangle$ attains exact negativity $0.5$, concurrence $1.0$, mutual information $2.0$, coherent information $1.0$, and CHSH Tsirelson bound $(2+\sqrt{2})/4$; proves Werner $W(p)$ separability at $p = 0.25$ and exact entanglement at $p = 0.70$ ($C = 0.55$, $\mathcal{N} = 0.275$).
+- `test_trace_distance_fidelity_and_fuchs_van_de_graaf`: Proves $D(|0\rangle, |+\rangle) = F(|0\rangle, |+\rangle) = 1/\sqrt{2}$ and verifies the Fuchs–van de Graaf bounds on mixed states.
+- `test_usd_povm_luders_instrument_and_qc_channel`: Proves optimal Unambiguous State Discrimination yields zero false positives, $p(?) = 1/\sqrt{2}$, valid Lüders post-measurement states, and an equivalent CPTP quantum-to-classical channel.
+
 ### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
 
-- Verifies `Graph.complete(4).quantumWalk(...)`, `Graph.complete(4).continuousQuantumWalk(...)`, `Graph.fromEdges(...)`, `quantumSpace(items).quantumSearch(...)`, `new QuantumRegister(4).qpe(...)`, and static no-cloning error propagation through `checkSource(...)`.
+- Verifies `Graph.complete(4).quantumWalk(...)`, `Graph.complete(4).continuousQuantumWalk(...)`, `Graph.fromEdges(...)`, `quantumSpace(items).quantumSearch(...)`, `new QuantumRegister(4).qpe(...)`, static no-cloning error propagation via `checkSource(...)`, `QuantumChannel` Choi/Stinespring/entanglement-breaking operations, `DensityMatrix` PPT/concurrence/CHSH/traceDistance/fidelity, and `unambiguousStateDiscrimination()`.
 
 ## How to Build, Run, and Test
 

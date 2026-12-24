@@ -13,9 +13,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   checkSource,
+  DensityMatrix,
   Graph,
+  QuantumChannel,
   QuantumRegister,
   quantumSpace,
+  unambiguousStateDiscrimination,
 } from "../src/index.ts";
 
 test("Graph.complete(4).quantumWalk amplifies marked vertex to exact 25/36", () => {
@@ -101,4 +104,54 @@ test("checkSource rejects static no-cloning violations", () => {
     () => checkSource("let q: Qubit = Qubit(); cx(q, q);"),
     /NoCloningViolation/,
   );
+});
+
+test("QuantumChannel.amplitudeDamping exposes Choi matrix, minimal Stinespring isometry, and exact evolution", () => {
+  const amp = QuantumChannel.amplitudeDamping(0.3);
+  const rep = amp.inspect();
+  assert.equal(rep.isCptp, true);
+  assert.equal(rep.krausRank, 2);
+  assert.equal(rep.envDim, 2);
+  assert.equal(rep.isValidIsometry, true);
+  assert.equal(rep.choi.rows, 4);
+  assert.equal(rep.stinespringIsometry.rows, 4);
+  assert.equal(rep.stinespringIsometry.cols, 2);
+
+  const evolved = amp.apply(DensityMatrix.basis1());
+  assert.equal(evolved.stinespringMatchesKraus, true);
+  assert.ok(Math.abs(evolved.output.entries[0][0] - 0.3) < 1e-8);
+  assert.ok(Math.abs(evolved.output.entries[3][0] - 0.7) < 1e-8);
+});
+
+test("QuantumChannel.depolarizing detects entanglement-breaking threshold at p = 0.5", () => {
+  assert.equal(QuantumChannel.depolarizing(0.25).isEntanglementBreaking(), false);
+  assert.equal(QuantumChannel.depolarizing(0.6).isEntanglementBreaking(), true);
+  assert.equal(QuantumChannel.completelyDephasing().isEntanglementBreaking(), true);
+});
+
+test("DensityMatrix analyzes Bell CHSH Tsirelson bound and Werner PPT/concurrence threshold", () => {
+  const bell = DensityMatrix.bellPhiPlus();
+  assert.equal(bell.isPpt(), false);
+  assert.ok(Math.abs(bell.concurrence() - 1.0) < 1e-8);
+  assert.ok(Math.abs(bell.chshWinProbability() - (2 + Math.SQRT2) / 4) < 1e-8);
+
+  const sep = DensityMatrix.werner(0.25);
+  assert.equal(sep.isPpt(), true);
+  assert.ok(sep.concurrence() < 1e-8);
+
+  const ent = DensityMatrix.werner(0.7);
+  assert.equal(ent.isPpt(), false);
+  assert.ok(Math.abs(ent.concurrence() - 0.55) < 1e-8);
+});
+
+test("DensityMatrix traceDistance, fidelity, and USD POVM match Sorbonne QIT exact values", () => {
+  const zero = DensityMatrix.basis0();
+  const plus = DensityMatrix.plus();
+  assert.ok(Math.abs(zero.traceDistance(plus) - Math.SQRT1_2) < 1e-8);
+  assert.ok(Math.abs(zero.fidelity(plus) - Math.SQRT1_2) < 1e-8);
+
+  const usd = unambiguousStateDiscrimination();
+  assert.ok(Math.abs(usd.onZero[0] - (1 - Math.SQRT1_2)) < 1e-8);
+  assert.ok(usd.onZero[1] < 1e-8);
+  assert.ok(Math.abs(usd.onZero[2] - Math.SQRT1_2) < 1e-8);
 });

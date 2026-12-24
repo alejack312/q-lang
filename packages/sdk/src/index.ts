@@ -558,3 +558,15 @@ function resolveBinaryPath(explicitPath?: string): string {
 function formatIntArray(values: readonly number[]): string {
   return `[${values.map((v) => String(Math.trunc(v))).join(", ")}]`;
 }
+
+export {
+  DensityMatrix,
+  QuantumChannel,
+  unambiguousStateDiscrimination,
+  type ChannelApplication,
+  type ChannelRepresentation,
+  type ComplexMatrix,
+  type StateAnalysis,
+  type StateComparison,
+  type UsdResult,
+} from "./qit.ts";
