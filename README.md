@@ -90,6 +90,8 @@
 
 ## Known Errors, Limitations & Reproduction Steps
 
+> For a deep, candid engineering and industry critique of high-level quantum languages—including the Abstraction Cliff ($O(2^n)$/$O(4^n)$ synthesis traps), NISQ hardware reality, the simulation/verification wall, prior art (Q#, Silq, Guppy, Classiq), and `q-lang`'s strategic wedge—see [PITFALLS_AND_LIMITATIONS.md](PITFALLS_AND_LIMITATIONS.md).
+
 1. **Simulator Qubit Safety Cap (22 Qubits):**
    - *Cause:* Exact statevector simulation requires $16 \cdot 2^n$ bytes of RAM ($22$ qubits $\approx 64\text{ MiB}$; $26$ qubits $\approx 1\text{ GiB}$). Circuits exceeding 22 qubits return a descriptive `SimulationError` rather than triggering an out-of-memory crash.
    - *Reproduction:* Run `qlang eval --code "let r: QRegister = QRegister(23); let m = r.measureAll();"`. The CLI exits with status 1 and reports the 22-qubit safety cap.
