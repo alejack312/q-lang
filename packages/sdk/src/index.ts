@@ -605,6 +605,55 @@ export interface VerificationOutcome {
   readonly depthAfter: number;
 }
 
+/** Supported physical coupling-map topology presets for `transpileSource` and `estimateSourceResources`. */
+export type HardwareTargetName = "all-to-all" | "linear" | "grid" | "heavy-hex";
+
+/** Supported native basis gate sets for hardware transpilation. */
+export type NativeBasisName = "elementary" | "ibm-eagle" | "ibm-heron" | "ionq";
+
+/** Honest hardware resource metrics and Abstraction Cliff warnings returned by `estimateSourceResources`. */
+export interface ResourceMetrics {
+  readonly logicalQubits: number;
+  readonly totalGates: number;
+  readonly singleQubitGates: number;
+  readonly twoQubitGates: number;
+  readonly tCount: number;
+  readonly toffoliCount: number;
+  readonly circuitDepth: number;
+  readonly twoQubitDepth: number;
+  readonly opaqueUnitaryCount: number;
+  readonly maxOpaqueUnitaryQubits: number;
+  readonly estimatedSuccessProbability: number;
+  readonly warnings: readonly string[];
+}
+
+/** Wrapper returned by `estimateSourceResources`. */
+export interface ResourceReport {
+  readonly circuitName: string;
+  readonly target: string;
+  readonly basis: string;
+  readonly resources: ResourceMetrics;
+}
+
+/** Options controlling hardware transpilation and resource estimation. */
+export interface TranspileOptions {
+  readonly target?: HardwareTargetName;
+  readonly basis?: NativeBasisName;
+  readonly binaryPath?: string;
+}
+
+/** Full transpilation output returned by `transpileSource`. */
+export interface TranspileReport {
+  readonly target: string;
+  readonly basis: string;
+  readonly physicalQubits: number;
+  readonly swapsInserted: number;
+  readonly initialLayout: readonly number[];
+  readonly finalLayout: readonly number[];
+  readonly resources: ResourceMetrics;
+  readonly openQasm3: string;
+}
+
 /**
  * Compiles and executes raw `.ql` source code on the active WebAssembly or native `qlang` runtime.
  *
@@ -657,6 +706,48 @@ export function verifySource(source: string, binaryPath?: string): VerificationO
     ["verify", "--code", source, "--json"],
     binaryPath,
   );
+}
+
+/**
+ * Synthesizes opaque unitaries/state-preps, routes via bidirectional SABRE onto a physical
+ * coupling map, translates to the target native basis, and returns zero-stub OpenQASM 3.0
+ * plus honest resource metrics.
+ *
+ * @param source Valid `.ql` source text (unitary circuit).
+ * @param options Optional hardware target topology, native basis, and CLI binary path.
+ * @return Parsed `TranspileReport`.
+ */
+export function transpileSource(source: string, options?: TranspileOptions): TranspileReport {
+  const args = ["transpile", "--code", source];
+  if (options?.target) {
+    args.push("--target", options.target);
+  }
+  if (options?.basis) {
+    args.push("--basis", options.basis);
+  }
+  return invokeQlangJson<TranspileReport>(args, options?.binaryPath);
+}
+
+/**
+ * Computes honest hardware resource metrics (CNOT count, T-count, two-qubit depth, NISQ success
+ * probability, and Abstraction Cliff warnings) for compiled `.ql` source code.
+ *
+ * @param source Valid `.ql` source text.
+ * @param options Optional hardware target topology, native basis, and CLI binary path.
+ * @return Parsed `ResourceReport`.
+ */
+export function estimateSourceResources(
+  source: string,
+  options?: TranspileOptions,
+): ResourceReport {
+  const args = ["resources", "--code", source];
+  if (options?.target) {
+    args.push("--target", options.target);
+  }
+  if (options?.basis) {
+    args.push("--basis", options.basis);
+  }
+  return invokeQlangJson<ResourceReport>(args, options?.binaryPath);
 }
 
 /**

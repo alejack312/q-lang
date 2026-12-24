@@ -22,6 +22,7 @@ import {
   compileToOpenQasm,
   DensityMatrix,
   encodeFramedArgs,
+  estimateSourceResources,
   evaluateBlochQfim,
   executeSource,
   getActiveBackend,
@@ -43,6 +44,7 @@ import {
   runVubqcVerification,
   setBackend,
   StabilizerCode,
+  transpileSource,
   unambiguousStateDiscrimination,
   verifySource,
 } from "../src/index.ts";
@@ -646,4 +648,67 @@ test("Hypergraph SMART connectivities, Init schemes, den Nest expectation, and M
   });
   assert.equal(gv.numGenerators, 12);
   assert.ok(gv.gradientVariance > 0);
+});
+
+test("Milestones 1–3 (dynamic feedback, auto-uncomputation, SABRE transpile & resources) run in WASM", () => {
+  // M1: Dynamic mid-circuit measurement feedback teleportation + reset
+  const teleportSrc = [
+    "let q0: Qubit = Qubit();",
+    "let q1: Qubit = Qubit();",
+    "let q2: Qubit = Qubit();",
+    "q0.ry(1.1);",
+    "q1.h();",
+    "q1.cx(q2);",
+    "q0.cx(q1);",
+    "q0.h();",
+    "let b0: Bit = q0.measureBit();",
+    "let b1: Bit = q1.measureBit();",
+    "if (b1 == 1) { q2.x(); }",
+    "if (b0 == 1) { q2.z(); }",
+    "q0.reset();",
+    "q0.x();",
+    "q2.ry(-1.1);",
+    "let verified: Measurement = measure(q2);",
+    "let reused: Measurement = measure(q0);",
+  ].join("\n");
+  const teleSim = executeSource(teleportSrc, { shots: 256, seed: 7 });
+  assert.ok(Math.abs(teleSim.outcomes[0].probabilities[0] - 1.0) < 1e-6);
+  assert.ok(Math.abs(teleSim.outcomes[1].probabilities[1] - 1.0) < 1e-6);
+  const teleQasm = compileToOpenQasm(teleportSrc);
+  assert.ok(teleQasm.includes("reset q[0];"));
+  assert.ok(teleQasm.includes("if ("));
+
+  // M2: Auto-uncomputation (mfree + const)
+  const uncomputeSrc = [
+    "mfree circuit phaseAnd(const a: Qubit, const b: Qubit) {",
+    "  let tmp: Qubit = Qubit();",
+    "  ccx(a, b, tmp);",
+    "  tmp.z();",
+    "}",
+    "let a: Qubit = Qubit();",
+    "let b: Qubit = Qubit();",
+    "a.h();",
+    "b.h();",
+    "phaseAnd(a, b);",
+    "let out: Measurement = measure(a, b);",
+  ].join("\n");
+  const uncompVerify = verifySource(uncomputeSrc);
+  assert.equal(uncompVerify.verified, true);
+  assert.ok(uncompVerify.fidelity > 0.999999);
+
+  // M3: Honest Resource Estimator + SABRE transpilation with zero opaque QASM stubs
+  const walkSrc = [
+    "let g: Graph = Graph.complete(4);",
+    "let walk: WalkResult = g.quantumWalk(marked: [3], steps: 1);",
+  ].join("\n");
+  const res = estimateSourceResources(walkSrc, { target: "heavy-hex", basis: "ibm-heron" });
+  assert.ok(res.resources.opaqueUnitaryCount > 0);
+  assert.ok(res.resources.warnings.some((w) => w.includes("Abstraction Cliff")));
+
+  const transpiled = transpileSource(walkSrc, { target: "heavy-hex", basis: "ibm-heron" });
+  assert.equal(transpiled.physicalQubits, 16);
+  assert.equal(transpiled.resources.opaqueUnitaryCount, 0);
+  assert.ok(transpiled.openQasm3.startsWith("OPENQASM 3.0;"));
+  assert.ok(!transpiled.openQasm3.includes("{ }"));
+  assert.ok(transpiled.openQasm3.includes("cz "));
 });
