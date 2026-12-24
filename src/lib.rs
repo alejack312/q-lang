@@ -13,6 +13,7 @@
 
 pub mod algorithms;
 pub mod codegen;
+pub mod crypto;
 pub mod desugar;
 pub mod ir;
 pub mod mbqc;

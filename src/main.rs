@@ -15,6 +15,11 @@ use q_lang::algorithms::adiabatic::{run_adiabatic_grover, run_adiabatic_maxcut};
 use q_lang::algorithms::bernstein_vazirani::{synthesize_bernstein_vazirani, OracleMode};
 use q_lang::algorithms::shor::run_shor_order_finding;
 use q_lang::codegen::qasm::emit_openqasm3;
+use q_lang::crypto::bb84::{
+    analyze_cq_state, binary_entropy, devetak_winter_bb84_rate, intercept_resend_rate, run_bb84,
+    Bb84Config,
+};
+use q_lang::crypto::protocols::{run_superdense_coding, run_teleportation};
 use q_lang::ir::circuit::{Circuit, ReadoutKind};
 use q_lang::ir::graph::Graph;
 use q_lang::mbqc::blind::{run_ubqc_protocol1, run_vubqc_verification};
@@ -57,6 +62,7 @@ fn main() {
         "qit" => handle_qit(&args[1..]),
         "mbqc" => handle_mbqc(&args[1..]),
         "alg" => handle_alg(&args[1..]),
+        "crypto" => handle_crypto(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -82,7 +88,8 @@ fn print_usage() {
          \tqlang verify <file.ql>\n\
          \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\
          \tqlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]\n\
-         \tqlang alg <maxcut|adiabatic-grover|bv|shor> [flags]"
+         \tqlang alg <maxcut|adiabatic-grover|bv|shor> [flags]\n\
+         \tqlang crypto <teleport|superdense|bb84|key-rate|cq-secrecy> [flags]"
     );
 }
 
@@ -1007,6 +1014,175 @@ fn handle_alg_shor(args: &[String]) -> Result<(), String> {
         factors_json,
         report.get_measured_peak(),
         report.get_peak_probability()
+    );
+    Ok(())
+}
+
+/// Dispatches `qlang crypto` subcommands for Teleportation, Superdense Coding, BB84, and CQ secrecy.
+///
+/// @param args Arguments following `crypto`.
+/// @return `Ok(())` or `Err(String)`.
+fn handle_crypto(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "Usage: qlang crypto <teleport|superdense|bb84|key-rate|cq-secrecy> [flags]".to_string(),
+        );
+    }
+    match args[0].as_str() {
+        "teleport" => handle_crypto_teleport(&args[1..]),
+        "superdense" => handle_crypto_superdense(&args[1..]),
+        "bb84" => handle_crypto_bb84(&args[1..]),
+        "key-rate" => handle_crypto_key_rate(&args[1..]),
+        "cq-secrecy" => handle_crypto_cq_secrecy(&args[1..]),
+        other => Err(format!("Unknown crypto subcommand '{}'", other)),
+    }
+}
+
+/// Executes 4-branch Quantum Teleportation for Bloch angles `(--theta, --phi)`.
+///
+/// @param args Flags `--theta <rad>` and `--phi <rad>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_crypto_teleport(args: &[String]) -> Result<(), String> {
+    let theta = get_flag_f64(args, "--theta")?.unwrap_or(1.1);
+    let phi = get_flag_f64(args, "--phi")?.unwrap_or(0.7);
+    let report = run_teleportation(theta, phi)?;
+    let branches_json: Vec<String> = report
+        .get_branches()
+        .iter()
+        .map(|b| {
+            format!(
+                "{{\"aliceBits\":[{},{}],\"probability\":{:.10},\"fidelity\":{:.12}}}",
+                b.get_alice_bits().0,
+                b.get_alice_bits().1,
+                b.get_probability(),
+                b.get_fidelity()
+            )
+        })
+        .collect();
+    println!(
+        "{{\"theta\":{:.10},\"phi\":{:.10},\"minFidelity\":{:.12},\"branches\":[{}],\"openQasm3\":\"{}\"}}",
+        theta,
+        phi,
+        report.get_min_fidelity(),
+        branches_json.join(","),
+        escape_cli_json(report.get_circuit_qasm())
+    );
+    Ok(())
+}
+
+/// Executes Superdense Coding for classical bits `--b0` and `--b1`.
+///
+/// @param args Flags `--b0 <0|1>` and `--b1 <0|1>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_crypto_superdense(args: &[String]) -> Result<(), String> {
+    let b0 = get_flag_usize(args, "--b0")?.unwrap_or(0) as u8;
+    let b1 = get_flag_usize(args, "--b1")?.unwrap_or(0) as u8;
+    let report = run_superdense_coding(b0, b1)?;
+    println!(
+        "{{\"sentBits\":[{},{}],\"decodedBits\":[{},{}],\"successProbability\":{:.12},\"gateCount\":{},\"openQasm3\":\"{}\"}}",
+        report.get_sent_bits().0,
+        report.get_sent_bits().1,
+        report.get_decoded_bits().0,
+        report.get_decoded_bits().1,
+        report.get_success_probability(),
+        report.get_gate_count(),
+        escape_cli_json(report.get_openqasm3())
+    );
+    Ok(())
+}
+
+/// Executes full BB84 QKD simulation with optional eavesdropper, noise, and Toeplitz extraction.
+///
+/// @param args Flags `--signals`, `--eavesdrop`, `--noise`, `--sample`, `--epsilon`, `--seed`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_crypto_bb84(args: &[String]) -> Result<(), String> {
+    let num_signals = get_flag_usize(args, "--signals")?.unwrap_or(2000);
+    let eavesdrop_rate = get_flag_f64(args, "--eavesdrop")?.unwrap_or(0.0);
+    let channel_noise = get_flag_f64(args, "--noise")?.unwrap_or(0.0);
+    let sample_fraction = get_flag_f64(args, "--sample")?.unwrap_or(0.25);
+    let epsilon_sec = get_flag_f64(args, "--epsilon")?.unwrap_or(1e-6);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let config = Bb84Config::new(
+        num_signals,
+        eavesdrop_rate,
+        channel_noise,
+        sample_fraction,
+        epsilon_sec,
+        seed,
+    )?;
+    let report = run_bb84(&config);
+    println!(
+        "{{\"numSignals\":{},\"siftedLength\":{},\"testSampleSize\":{},\"rawKeyLength\":{},\"observedQber\":{:.10},\"expectedQber\":{:.10},\"devetakWinterRate\":{:.10},\"interceptResendRate\":{:.10},\"finiteKeyLength\":{},\"aborted\":{},\"keysMatch\":{},\"extractedKeyHex\":\"{}\"}}",
+        report.get_num_signals(),
+        report.get_sifted_length(),
+        report.get_test_sample_size(),
+        report.get_raw_key_length(),
+        report.get_observed_qber(),
+        report.get_expected_qber(),
+        report.get_devetak_winter_rate(),
+        report.get_intercept_resend_rate(),
+        report.get_finite_key_length(),
+        report.is_aborted(),
+        report.keys_match(),
+        report.get_extracted_key_hex()
+    );
+    Ok(())
+}
+
+/// Evaluates analytical Devetak–Winter and intercept-and-resend BB84 key rates.
+///
+/// @param args Flags `--qber <Q>` and optional `--eavesdrop <r>`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_crypto_key_rate(args: &[String]) -> Result<(), String> {
+    let qber = get_flag_f64(args, "--qber")?.unwrap_or(0.0);
+    let eavesdrop = get_flag_f64(args, "--eavesdrop")?.unwrap_or((4.0 * qber).min(1.0));
+    println!(
+        "{{\"qber\":{:.10},\"binaryEntropy\":{:.10},\"devetakWinterRate\":{:.10},\"interceptResendRate\":{:.10}}}",
+        qber,
+        binary_entropy(qber),
+        devetak_winter_bb84_rate(qber),
+        intercept_resend_rate(eavesdrop)
+    );
+    Ok(())
+}
+
+/// Evaluates canonical classical–quantum state secrecy (`perfect`, `leaked`, `partial`).
+///
+/// @param args Flag `--mode <perfect|leaked|partial>`.
+/// @return `Ok(())` printing JSON Holevo chi and secrecy trace distance.
+fn handle_crypto_cq_secrecy(args: &[String]) -> Result<(), String> {
+    let mode = get_flag_value(args, "--mode").unwrap_or_else(|| "perfect".to_string());
+    let ensemble = match mode.as_str() {
+        "perfect" => {
+            let mix = DensityMatrix::maximally_mixed(2)?;
+            vec![(0.5, mix.clone()), (0.5, mix)]
+        }
+        "leaked" => vec![
+            (0.5, DensityMatrix::basis(2, 0)?),
+            (0.5, DensityMatrix::basis(2, 1)?),
+        ],
+        "partial" => {
+            let zero = DensityMatrix::basis(2, 0)?;
+            let plus = DensityMatrix::from_ket(&[
+                Complex::new(FRAC_1_SQRT_2, 0.0),
+                Complex::new(FRAC_1_SQRT_2, 0.0),
+            ])?;
+            vec![(0.5, zero), (0.5, plus)]
+        }
+        other => {
+            return Err(format!(
+                "Unknown cq-secrecy mode '{}', expected perfect, leaked, or partial",
+                other
+            ));
+        }
+    };
+    let report = analyze_cq_state(&ensemble)?;
+    println!(
+        "{{\"mode\":\"{}\",\"holevoChi\":{:.10},\"secrecyTraceDistance\":{:.10}}}",
+        mode,
+        report.get_holevo_chi(),
+        report.get_secrecy_trace_distance()
     );
     Ok(())
 }

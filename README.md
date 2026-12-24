@@ -68,8 +68,9 @@
 - `src/qit/` (`matrix`, `state`, `channel`): General Quantum Information Theory core implementing dense complex matrix algebra with Hermitian Jacobi eigendecomposition, `DensityMatrix` (partial trace, canonical purification, von Neumann entropy, mutual/coherent information, trace distance, Uhlmann–Jozsa fidelity, partial transpose / Peres–Horodecki PPT criterion, negativity, Wootters concurrence, and CHSH Bell nonlocality), `QuantumChannel` (Kraus operators, Choi–Jamiołkowski isomorphism, CP/TP and Horodecki entanglement-breaking verification, minimal Stinespring dilation $V$ and complementary channel $\Lambda^c$), `Povm` (optimal USD POVM, Lüders instruments, and quantum-to-classical channel lifting).
 - `src/mbqc/` (`graph_state`, `calculus`, `simulator`, `blind`): Measurement-Based Quantum Computing engine implementing graph-state synthesis (`Graph.toGraphState()`, `Graph.brickwork(rows, cols)`), Pauli stabilizer generator verification ($K_u = X_u \bigotimes_{v \in N(u)} Z_v$), Danos–Kashefi–Panangaden Measurement Calculus (`N`, `E`, `M`, `X`, `Z`), definiteness checking (`D0`–`D3`), NEMC standardization, causal flow synthesis/verification (`OpenGraph`), branch-complete strong-determinism simulation across all $2^m$ branches, UBQC Protocol 1 (correctness + information-theoretic blindness), and VUBQC trap-and-dummy verification.
 - `src/algorithms/` (`adiabatic`, `bernstein_vazirani`, `shor`): High-level quantum algorithms from Sorbonne QAlg Lectures 1 & 3 — Adiabatic MaxCut (`Graph.maxCutAdiabatic`, compiled into pure elementary 2nd-order Suzuki–Trotter gates + symmetry-sector spectral gap analyzer), 2D Adiabatic Grover (linear and Roland–Cerf local schedule), single-query Bernstein–Vazirani (`QRegister.bernsteinVazirani`, phase and bit-oracle kickback modes), and Shor's quantum order-finding + continued-fractions integer factoring.
+- `src/crypto/` (`protocols`, `bb84`): Quantum Cryptography primitives from Sorbonne QIT Note 04 & QCrypt Notes 02–05 — 4-branch verified Quantum Teleportation + deferred-measurement OpenQASM 3.0 export, Superdense Coding, full prepare-and-measure BB84 QKD (sifting, parameter estimation, Devetak–Winter $1 - 2h_2(Q)$ & intercept-resend rates, finite-size Hoeffding/leftover-hash bounds, and 2-universal Toeplitz privacy amplification), and classical–quantum (cq) state Holevo $\chi$ + trace-distance secrecy analysis.
 - `src/codegen/` (`qasm`, `typescript`): Emits `OPENQASM 3.0;` with `stdgates.inc` and strictly typed `.ts` bindings.
-- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`, `runAdiabaticGrover`, `runShorFactor`) backed by the native `qlang` CLI binary.
+- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`, `runAdiabaticGrover`, `runShorFactor`, `runTeleportation`, `runSuperdenseCoding`, `runBb84`, `bb84KeyRates`, `analyzeCqSecrecy`) backed by the native `qlang` CLI binary.
 
 ### Data Structures & Performance Optimizations
 
@@ -140,9 +141,17 @@
 - `test_bernstein_vazirani_phase_and_bit_oracle_equivalence`: Proves both phase-oracle and bit-oracle kickback modes recover the 5-qubit secret `21` with probability $1.0$ in 1 query and enforce affine use-after-measure safety.
 - `test_shor_order_finding_and_factoring_15_and_21`: Proves continued-fraction convergents and full quantum order-finding + factoring circuits recover $r = 4 \to (3, 5)$ for $N = 15$ and non-dyadic $r = 6 \to (3, 7)$ for $N = 21$.
 
+### Quantum Cryptography Suite (`tests/quantum_cryptography_tests.rs`)
+
+- `test_quantum_teleportation_all_four_bell_branches`: Proves arbitrary Bloch states teleport with exact probability $0.25$ and fidelity $1.0$ across all 4 Bell outcomes, emitting valid OpenQASM 3.0.
+- `test_superdense_coding_all_four_bit_pairs`: Proves all four 2-bit messages `(00, 01, 10, 11)` decode with exact probability $1.0$.
+- `test_bb84_honest_key_extraction_and_eavesdropper_abort`: Proves honest BB84 extracts a matching Toeplitz-hashed secret key, noisy 2% channels still yield positive finite keys, and intercept-and-resend Eve ($r = 1.0$) drives QBER to $\approx 25\%$ and triggers protocol abort.
+- `test_devetak_winter_and_intercept_resend_formulas`: Proves the exact Shor–Preskill threshold ($Q^* \approx 11.00\%$) and the QCrypt Lecture 3 intercept-resend rate $1 - h_2(r/4) - r/2$.
+- `test_cq_state_holevo_and_secrecy_trace_distance`: Proves exact Holevo $\chi$ and trace-distance secrecy $D(\rho_{XE}, \omega_X \otimes \rho_E)$ on perfectly secret, fully leaked, and non-orthogonal $|0\rangle / |+\rangle$ ensembles.
+
 ### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
 
-- Verifies all 17 end-to-end TypeScript tests across Quantum Walks, Grover Search, QPE, no-cloning checks, `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, and `runShorFactor()`.
+- Verifies all 21 end-to-end TypeScript tests across Quantum Walks, Grover Search, QPE, no-cloning checks, `QuantumChannel` Choi/Stinespring/EB, `DensityMatrix` PPT/concurrence/CHSH/distances/USD, `Graph.toGraphState()`, `MbqcPattern` NEMC/flow/UBQC, `runVubqcVerification()`, `Graph.maxCutAdiabatic()`, `runAdiabaticGrover()`, `QuantumRegister.bernsteinVazirani()`, `runShorFactor()`, `runTeleportation()`, `runSuperdenseCoding()`, `runBb84()`, `bb84KeyRates()`, and `analyzeCqSecrecy()`.
 
 ## How to Build, Run, and Test
 

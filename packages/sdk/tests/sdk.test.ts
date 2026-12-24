@@ -12,6 +12,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  analyzeCqSecrecy,
+  bb84KeyRates,
   checkSource,
   DensityMatrix,
   Graph,
@@ -20,7 +22,10 @@ import {
   QuantumRegister,
   quantumSpace,
   runAdiabaticGrover,
+  runBb84,
   runShorFactor,
+  runSuperdenseCoding,
+  runTeleportation,
   runVubqcVerification,
   unambiguousStateDiscrimination,
 } from "../src/index.ts";
@@ -237,4 +242,51 @@ test("runShorFactor factors N=15 (r=4) and N=21 (r=6) via quantum order finding 
   const r21 = runShorFactor({ n: 21, base: 2, countingQubits: 8, seed: 42 });
   assert.equal(r21.foundOrder, 6);
   assert.deepEqual(r21.factors, [3, 7]);
+});
+
+test("runTeleportation transfers arbitrary Bloch state with unit fidelity across all 4 Bell branches", () => {
+  const result = runTeleportation({ theta: 1.23, phi: 2.41 });
+  assert.equal(result.branches.length, 4);
+  assert.ok(Math.abs(result.minFidelity - 1.0) < 1e-8);
+  for (const branch of result.branches) {
+    assert.ok(Math.abs(branch.probability - 0.25) < 1e-8);
+    assert.ok(Math.abs(branch.fidelity - 1.0) < 1e-8);
+  }
+  assert.ok(result.openQasm3.startsWith("OPENQASM 3.0;"));
+});
+
+test("runSuperdenseCoding decodes all four 2-bit messages with probability 1.0", () => {
+  for (const [b0, b1] of [[0, 0], [0, 1], [1, 0], [1, 1]] as const) {
+    const res = runSuperdenseCoding({ b0, b1 });
+    assert.deepEqual(res.decodedBits, [b0, b1]);
+    assert.ok(Math.abs(res.successProbability - 1.0) < 1e-8);
+  }
+});
+
+test("runBb84 extracts secret key when honest and aborts under intercept-and-resend Eve", () => {
+  const honest = runBb84({ numSignals: 4000, eavesdropRate: 0.0, seed: 42 });
+  assert.equal(honest.aborted, false);
+  assert.equal(honest.keysMatch, true);
+  assert.ok(honest.finiteKeyLength > 500);
+  assert.ok(honest.extractedKeyHex.length > 0);
+
+  const attacked = runBb84({ numSignals: 6000, eavesdropRate: 1.0, seed: 42 });
+  assert.equal(attacked.aborted, true);
+  assert.equal(attacked.finiteKeyLength, 0);
+  assert.ok(Math.abs(attacked.observedQber - 0.25) < 0.04);
+});
+
+test("bb84KeyRates and analyzeCqSecrecy match Devetak-Winter and Holevo bounds", () => {
+  const safe = bb84KeyRates(0.05);
+  assert.ok(safe.devetakWinterRate > 0.4);
+  const broken = bb84KeyRates(0.12);
+  assert.equal(broken.devetakWinterRate, 0);
+
+  const perfect = analyzeCqSecrecy("perfect");
+  assert.ok(perfect.holevoChi < 1e-8);
+  assert.ok(perfect.secrecyTraceDistance < 1e-8);
+
+  const leaked = analyzeCqSecrecy("leaked");
+  assert.ok(Math.abs(leaked.holevoChi - 1.0) < 1e-8);
+  assert.ok(Math.abs(leaked.secrecyTraceDistance - 0.5) < 1e-8);
 });

@@ -672,3 +672,20 @@ export {
   type ShorOptions,
   type ShorOutcome,
 } from "./algorithms.ts";
+
+export {
+  analyzeCqSecrecy,
+  bb84KeyRates,
+  runBb84,
+  runSuperdenseCoding,
+  runTeleportation,
+  type Bb84Options,
+  type Bb84Outcome,
+  type CqSecrecyOutcome,
+  type KeyRateOutcome,
+  type SuperdenseOptions,
+  type SuperdenseOutcome,
+  type TeleportBranchOutcome,
+  type TeleportationOptions,
+  type TeleportationOutcome,
+} from "./crypto.ts";
