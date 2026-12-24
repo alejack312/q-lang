@@ -15,6 +15,9 @@ pub enum TokenKind {
     // Keywords
     Let,
     Circuit,
+    QFree,
+    MFree,
+    Const,
     Return,
     For,
     In,
@@ -108,6 +111,9 @@ impl fmt::Display for TokenKind {
         match self {
             TokenKind::Let => write!(f, "'let'"),
             TokenKind::Circuit => write!(f, "'circuit'"),
+            TokenKind::QFree => write!(f, "'qfree'"),
+            TokenKind::MFree => write!(f, "'mfree'"),
+            TokenKind::Const => write!(f, "'const'"),
             TokenKind::Return => write!(f, "'return'"),
             TokenKind::For => write!(f, "'for'"),
             TokenKind::In => write!(f, "'in'"),

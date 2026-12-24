@@ -119,11 +119,12 @@ pub fn optimize_circuit(circuit: &Circuit) -> OptimizationReport {
         }
     }
 
-    let optimized = Circuit::from_parts(
+    let optimized = Circuit::from_parts_with_ancillas(
         circuit.get_name().to_string(),
         circuit.get_num_qubits(),
         current_gates,
         circuit.get_readouts().to_vec(),
+        circuit.get_uncomputed_ancillas().to_vec(),
     );
     let gates_after = optimized.get_gates().len();
     let depth_after = optimized.compute_depth();

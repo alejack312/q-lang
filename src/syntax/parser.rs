@@ -8,8 +8,8 @@
 //! @depends syntax::ast, syntax::lexer, syntax::span, syntax::token
 
 use crate::syntax::ast::{
-    BinaryOp, CallArgument, CircuitDecl, Expr, LoopUpdate, Parameter, Program, Statement,
-    TypeAnnotation, UnaryOp,
+    BinaryOp, CallArgument, CircuitDecl, CircuitEffect, Expr, LoopUpdate, Parameter, Program,
+    Statement, TypeAnnotation, UnaryOp,
 };
 use crate::syntax::lexer::{LexError, Lexer};
 use crate::syntax::span::Span;
@@ -105,7 +105,10 @@ impl Parser {
         let mut statements = Vec::new();
 
         while !self.check(&TokenKind::Eof) {
-            if self.check(&TokenKind::Circuit) {
+            if self.check(&TokenKind::Circuit)
+                || self.check(&TokenKind::QFree)
+                || self.check(&TokenKind::MFree)
+            {
                 circuits.push(self.parse_circuit_decl()?);
             } else {
                 statements.push(self.parse_statement()?);
@@ -115,21 +118,40 @@ impl Parser {
         Ok(Program::new(circuits, statements))
     }
 
-    /// Parses a `circuit name(params...): ReturnType { body }` declaration.
+    /// Parses a `[qfree | mfree] circuit name([const] params...): ReturnType { body }` declaration.
     ///
     /// @return Parsed `CircuitDecl` or `Err(ParseError)`.
     fn parse_circuit_decl(&mut self) -> Result<CircuitDecl, ParseError> {
-        let start_span = self.expect(&TokenKind::Circuit)?.get_span();
+        let (effect, prefix_span) = if let Some(span) = self.match_span(&TokenKind::QFree) {
+            (CircuitEffect::QFree, Some(span))
+        } else if let Some(span) = self.match_span(&TokenKind::MFree) {
+            (CircuitEffect::MFree, Some(span))
+        } else {
+            (CircuitEffect::General, None)
+        };
+        let circuit_span = self.expect(&TokenKind::Circuit)?.get_span();
+        let start_span = prefix_span.unwrap_or(circuit_span);
         let (name, _) = self.expect_identifier("circuit name")?;
         self.expect(&TokenKind::LParen)?;
 
         let mut parameters = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
-                let (param_name, param_span) = self.expect_identifier("parameter name")?;
+                let const_span = self.match_span(&TokenKind::Const);
+                let is_const = const_span.is_some();
+                let (param_name, name_span) = self.expect_identifier("parameter name")?;
+                let param_span = match const_span {
+                    Some(cs) => cs.merge(name_span),
+                    None => name_span,
+                };
                 self.expect(&TokenKind::Colon)?;
                 let type_annotation = self.parse_type_annotation()?;
-                parameters.push(Parameter::new(param_name, type_annotation, param_span));
+                parameters.push(Parameter::with_const(
+                    param_name,
+                    type_annotation,
+                    is_const,
+                    param_span,
+                ));
                 if !self.match_kind(&TokenKind::Comma) {
                     break;
                 }
@@ -144,8 +166,9 @@ impl Parser {
         };
 
         let (body, end_span) = self.parse_block()?;
-        Ok(CircuitDecl::new(
+        Ok(CircuitDecl::with_effect(
             name,
+            effect,
             parameters,
             return_type,
             body,
@@ -673,6 +696,19 @@ impl Parser {
             TokenKind::Identifier(name) => {
                 let name_owned = name.clone();
                 let ident_span = token.get_span();
+                if name_owned == "adjoint"
+                    && matches!(self.peek_next_kind(), Some(TokenKind::Identifier(_)))
+                    && matches!(self.peek_at_kind(2), Some(TokenKind::LParen))
+                {
+                    self.advance(); // consume contextual 'adjoint'
+                    let (callee, _) = self.expect_identifier("circuit name after 'adjoint'")?;
+                    let (arguments, end_span) = self.parse_argument_list()?;
+                    return Ok(Expr::AdjointCall {
+                        callee,
+                        arguments,
+                        span: ident_span.merge(end_span),
+                    });
+                }
                 self.advance();
                 if self.check(&TokenKind::LParen) {
                     let (arguments, end_span) = self.parse_argument_list()?;
@@ -767,7 +803,15 @@ impl Parser {
     ///
     /// @return `Some(&TokenKind)` if lookahead exists, otherwise `None`.
     fn peek_next_kind(&self) -> Option<&TokenKind> {
-        self.tokens.get(self.cursor + 1).map(Token::get_kind)
+        self.peek_at_kind(1)
+    }
+
+    /// Returns the `TokenKind` at `offset` tokens ahead of the current token, if any.
+    ///
+    /// @param offset Lookahead distance from the current cursor.
+    /// @return `Some(&TokenKind)` if within bounds, otherwise `None`.
+    fn peek_at_kind(&self, offset: usize) -> Option<&TokenKind> {
+        self.tokens.get(self.cursor + offset).map(Token::get_kind)
     }
 
     /// Advances the token cursor by one position unless already at EOF.
