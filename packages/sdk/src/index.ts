@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { synthesizeGraphStateFromEdges, type GraphStateOutcome } from "./mbqc.ts";
 
 /** Default shot count used when a caller omits `shots`. */
 const DEFAULT_SHOTS = 1024;
@@ -230,6 +231,43 @@ export class Graph {
   }
 
   /**
+   * Creates the universal BFK brickwork graph $B(\text{rows}, \text{cols})$ for MBQC/UBQC.
+   *
+   * @param rows Number of logical qubit rows ($\ge 2$).
+   * @param cols Number of brickwork columns ($\ge 5$).
+   * @return Immutable `Graph`.
+   * @throws Error if `rows < 2` or `cols < 5`.
+   */
+  public static brickwork(rows: number, cols: number): Graph {
+    if (!Number.isInteger(rows) || rows < 2 || !Number.isInteger(cols) || cols < 5) {
+      throw new Error(
+        `Graph.brickwork requires integer rows >= 2 and cols >= 5, got (${rows}, ${cols})`,
+      );
+    }
+    const edges: [number, number][] = [];
+    for (let r = 0; r < rows; r += 1) {
+      for (let c = 0; c < cols - 1; c += 1) {
+        edges.push([r * cols + c, r * cols + c + 1]);
+      }
+    }
+    for (let c = 0; c < cols - 1; c += 1) {
+      const mod8 = c % 8;
+      if (mod8 === 2) {
+        for (let r = 0; r < rows - 1; r += 2) {
+          edges.push([r * cols + c, (r + 1) * cols + c]);
+          edges.push([r * cols + c + 1, (r + 1) * cols + c + 1]);
+        }
+      } else if (mod8 === 6) {
+        for (let r = 1; r < rows - 1; r += 2) {
+          edges.push([r * cols + c, (r + 1) * cols + c]);
+          edges.push([r * cols + c + 1, (r + 1) * cols + c + 1]);
+        }
+      }
+    }
+    return new Graph(rows * cols, edges, `Graph.brickwork(${rows}, ${cols})`);
+  }
+
+  /**
    * Creates an arbitrary simple undirected graph from a vertex count and edge pairs.
    *
    * @param numVertices Number of vertices ($\ge 1$).
@@ -280,6 +318,18 @@ export class Graph {
    */
   public getEdges(): readonly (readonly [number, number])[] {
     return this.edges.map(([u, v]) => [u, v] as const);
+  }
+
+  /**
+   * Synthesizes the canonical graph state $|G\rangle = \prod_{(u,v)\in E} CZ_{uv} |+\rangle^{\otimes |V|}$,
+   * verifies all $|V|$ Pauli stabilizer generators $K_u = X_u \bigotimes_{v \in N(u)} Z_v$ ($\langle K_u \rangle = +1$),
+   * and returns the compiled OpenQASM 3.0 circuit.
+   *
+   * @param binaryPath Optional override path to the `qlang` executable.
+   * @return `GraphStateOutcome` containing verified stabilizers and OpenQASM 3.0.
+   */
+  public toGraphState(binaryPath?: string): GraphStateOutcome {
+    return synthesizeGraphStateFromEdges(this.numVertices, this.edges, binaryPath);
   }
 
   /**
@@ -570,3 +620,14 @@ export {
   type StateComparison,
   type UsdResult,
 } from "./qit.ts";
+
+export {
+  MbqcPattern,
+  runVubqcVerification,
+  type GraphStateOutcome,
+  type PatternAnalysis,
+  type StabilizerCheck,
+  type UbqcOutcome,
+  type VubqcOptions,
+  type VubqcOutcome,
+} from "./mbqc.ts";

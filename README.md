@@ -66,8 +66,9 @@
 - `src/optimize/` (`passes`): Fixed-point algebraic optimizer performing zero-angle rotation elimination, Clifford folding ($S^2 = Z$, $T^2 = S$), adjacent rotation merging, and dependency-aware self-inverse cancellation across commuting disjoint-qubit gates.
 - `src/simulator/` (`complex`, `statevector`, `sampler`): Contiguous `#[repr(C)]` 16-byte `Complex` statevector simulator using bit-stride loops, SplitMix64 + Xoshiro256++ deterministic shot sampling, and global-phase-invariant differential equivalence verification.
 - `src/qit/` (`matrix`, `state`, `channel`): General Quantum Information Theory core implementing dense complex matrix algebra with Hermitian Jacobi eigendecomposition, `DensityMatrix` (partial trace, canonical purification, von Neumann entropy, mutual/coherent information, trace distance, Uhlmann–Jozsa fidelity, partial transpose / Peres–Horodecki PPT criterion, negativity, Wootters concurrence, and CHSH Bell nonlocality), `QuantumChannel` (Kraus operators, Choi–Jamiołkowski isomorphism, CP/TP and Horodecki entanglement-breaking verification, minimal Stinespring dilation $V$ and complementary channel $\Lambda^c$), `Povm` (optimal USD POVM, Lüders instruments, and quantum-to-classical channel lifting).
+- `src/mbqc/` (`graph_state`, `calculus`, `simulator`, `blind`): Measurement-Based Quantum Computing engine implementing graph-state synthesis (`Graph.toGraphState()`, `Graph.brickwork(rows, cols)`), Pauli stabilizer generator verification ($K_u = X_u \bigotimes_{v \in N(u)} Z_v$), Danos–Kashefi–Panangaden Measurement Calculus (`N`, `E`, `M`, `X`, `Z`), definiteness checking (`D0`–`D3`), NEMC standardization, causal flow synthesis/verification (`OpenGraph`), branch-complete strong-determinism simulation across all $2^m$ branches, UBQC Protocol 1 (correctness + information-theoretic blindness), and VUBQC trap-and-dummy verification.
 - `src/codegen/` (`qasm`, `typescript`): Emits `OPENQASM 3.0;` with `stdgates.inc` and strictly typed `.ts` bindings.
-- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`) backed by the native `qlang` CLI binary.
+- `packages/sdk/`: Zero-dependency TypeScript dot-operator library (`Graph`, `QuantumSpace`, `QuantumRegister`, `DensityMatrix`, `QuantumChannel`, `MbqcPattern`) backed by the native `qlang` CLI binary.
 
 ### Data Structures & Performance Optimizations
 
@@ -121,9 +122,19 @@
 - `test_trace_distance_fidelity_and_fuchs_van_de_graaf`: Proves $D(|0\rangle, |+\rangle) = F(|0\rangle, |+\rangle) = 1/\sqrt{2}$ and verifies the Fuchs–van de Graaf bounds on mixed states.
 - `test_usd_povm_luders_instrument_and_qc_channel`: Proves optimal Unambiguous State Discrimination yields zero false positives, $p(?) = 1/\sqrt{2}$, valid Lüders post-measurement states, and an equivalent CPTP quantum-to-classical channel.
 
+### MBQC & Graph States Suite (`tests/mbqc_and_graph_states_tests.rs`)
+
+- `test_graph_state_stabilizers_and_ql_syntax`: Proves $|G\rangle$ for $C_4$, $K_4$, and brickwork $B(2,5)$ satisfies $\langle K_u \rangle = +1.0$ for every stabilizer generator, and verifies `.ql` `graph.toGraphState()`.
+- `test_measurement_calculus_definiteness_d0_d1_d2_d3`: Proves the Measurement Calculus validator catches all four well-formedness violations (`D0`, `D1`, `D2`, `D3`).
+- `test_universal_j_gate_identities_and_nemc_standardization`: Proves $J(0) = H$, $J(0)J(\alpha) = P(\alpha)$, and NEMC-standardized $J(\alpha)J(0)J(\beta) = J(\alpha + \beta)$ up to global phase across all branches.
+- `test_mbqc_cnot_pattern_exact_unitary`: Proves the standardized 4-qubit MBQC CNOT pattern reproduces the exact CNOT unitary across all 4 measurement branches.
+- `test_causal_flow_synthesis_on_line_and_brickwork`: Proves polynomial-time causal flow synthesis on linear cluster chains and $B(2,5)$ brickwork graphs and compiles strongly deterministic NEMC patterns.
+- `test_ubqc_protocol1_correctness_and_blindness`: Proves UBQC Protocol 1 achieves unit correctness fidelity ($1.0$) and zero trace distance from $\frac{1}{2}I$ (information-theoretic blindness).
+- `test_vubqc_trap_completeness_and_soundness`: Proves honest Bob passes 40/40 brickwork trap rounds while cheating Bob is rejected.
+
 ### TypeScript Dot-Operator SDK Suite (`packages/sdk/tests/sdk.test.ts`)
 
-- Verifies `Graph.complete(4).quantumWalk(...)`, `Graph.complete(4).continuousQuantumWalk(...)`, `Graph.fromEdges(...)`, `quantumSpace(items).quantumSearch(...)`, `new QuantumRegister(4).qpe(...)`, static no-cloning error propagation via `checkSource(...)`, `QuantumChannel` Choi/Stinespring/entanglement-breaking operations, `DensityMatrix` PPT/concurrence/CHSH/traceDistance/fidelity, and `unambiguousStateDiscrimination()`.
+- Verifies `Graph.complete(4).quantumWalk(...)`, `Graph.complete(4).continuousQuantumWalk(...)`, `Graph.fromEdges(...)`, `Graph.cycle(4).toGraphState()`, `Graph.brickwork(2, 5).toGraphState()`, `quantumSpace(items).quantumSearch(...)`, `new QuantumRegister(4).qpe(...)`, static no-cloning error propagation via `checkSource(...)`, `QuantumChannel` Choi/Stinespring/entanglement-breaking operations, `DensityMatrix` PPT/concurrence/CHSH/traceDistance/fidelity, `unambiguousStateDiscrimination()`, `MbqcPattern` standardization/flow/UBQC, and `runVubqcVerification()`.
 
 ## How to Build, Run, and Test
 

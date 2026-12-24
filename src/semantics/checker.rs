@@ -732,6 +732,15 @@ impl TypeChecker {
                 );
                 Type::Graph
             }
+            "brickwork" => {
+                self.expect_positional_types(
+                    "Graph.brickwork",
+                    arguments,
+                    &[Type::Int, Type::Int],
+                    span,
+                );
+                Type::Graph
+            }
             "fromEdges" => {
                 self.expect_positional_types(
                     "Graph.fromEdges",
@@ -789,6 +798,16 @@ impl TypeChecker {
                     span,
                 );
                 Type::WalkResult
+            }
+            "toGraphState" => {
+                if !arguments.is_empty() {
+                    self.push_error(
+                        SemanticErrorKind::InvalidArguments,
+                        "Graph.toGraphState() takes 0 arguments",
+                        span,
+                    );
+                }
+                Type::QRegister
             }
             _ => {
                 self.push_error(

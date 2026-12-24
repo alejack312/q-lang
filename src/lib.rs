@@ -14,6 +14,7 @@
 pub mod codegen;
 pub mod desugar;
 pub mod ir;
+pub mod mbqc;
 pub mod optimize;
 pub mod qit;
 pub mod semantics;

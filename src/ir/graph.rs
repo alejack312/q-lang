@@ -113,6 +113,48 @@ impl Graph {
         Self::from_edges(num_vertices, &edges)
     }
 
+    /// Constructs the universal BFK brickwork graph $B(n, m)$ for Universal Blind Quantum Computation.
+    ///
+    /// Vertices are indexed row-major as `row * cols + col` for `0 <= row < rows`, `0 <= col < cols`.
+    /// Connects every horizontal adjacent pair `(r, c)-(r, c+1)`, and places staggered vertical
+    /// `CZ` bridges on pairs `(r, c)-(r+1, c)` and `(r, c+1)-(r+1, c+1)` alternating parity
+    /// across 4-column bricks (Broadbent–Fitzsimons–Kashefi 2009).
+    ///
+    /// @param rows Number of logical qubit rows ($n \ge 2$).
+    /// @param cols Number of columns ($m \ge 5$).
+    /// @return `Ok(Graph)` or `Err(String)` if dimensions are too small.
+    pub fn brickwork(rows: usize, cols: usize) -> Result<Self, String> {
+        if rows < 2 || cols < 5 {
+            return Err(format!(
+                "Brickwork graph requires rows >= 2 and cols >= 5, got ({}, {})",
+                rows, cols
+            ));
+        }
+        let num_vertices = rows * cols;
+        let mut edges = Vec::new();
+        for r in 0..rows {
+            for c in 0..(cols - 1) {
+                edges.push((r * cols + c, r * cols + c + 1));
+            }
+        }
+        // Place staggered two-column vertical bridges per BFK brickwork lattice definition.
+        for c in 0..(cols - 1) {
+            let mod8 = c % 8;
+            if mod8 == 2 {
+                for r in (0..(rows - 1)).step_by(2) {
+                    edges.push((r * cols + c, (r + 1) * cols + c));
+                    edges.push((r * cols + c + 1, (r + 1) * cols + c + 1));
+                }
+            } else if mod8 == 6 {
+                for r in (1..(rows - 1)).step_by(2) {
+                    edges.push((r * cols + c, (r + 1) * cols + c));
+                    edges.push((r * cols + c + 1, (r + 1) * cols + c + 1));
+                }
+            }
+        }
+        Self::from_edges(num_vertices, &edges)
+    }
+
     /// Returns the number of vertices $|V|$ in the graph.
     ///
     /// @return Vertex count.

@@ -15,9 +15,11 @@ import {
   checkSource,
   DensityMatrix,
   Graph,
+  MbqcPattern,
   QuantumChannel,
   QuantumRegister,
   quantumSpace,
+  runVubqcVerification,
   unambiguousStateDiscrimination,
 } from "../src/index.ts";
 
@@ -154,4 +156,48 @@ test("DensityMatrix traceDistance, fidelity, and USD POVM match Sorbonne QIT exa
   assert.ok(Math.abs(usd.onZero[0] - (1 - Math.SQRT1_2)) < 1e-8);
   assert.ok(usd.onZero[1] < 1e-8);
   assert.ok(Math.abs(usd.onZero[2] - Math.SQRT1_2) < 1e-8);
+});
+
+test("Graph.cycle(4).toGraphState and Graph.brickwork(2,5).toGraphState verify all +1 stabilizers", () => {
+  const ringGs = Graph.cycle(4).toGraphState();
+  assert.equal(ringGs.numVertices, 4);
+  assert.equal(ringGs.allStabilizersVerified, true);
+  assert.equal(ringGs.stabilizers.length, 4);
+  for (const stab of ringGs.stabilizers) {
+    assert.ok(Math.abs(stab.expectation - 1.0) < 1e-8);
+  }
+  assert.ok(ringGs.openQasm3.startsWith("OPENQASM 3.0;"));
+
+  const brickGs = Graph.brickwork(2, 5).toGraphState();
+  assert.equal(brickGs.numVertices, 10);
+  assert.equal(brickGs.allStabilizersVerified, true);
+});
+
+test("MbqcPattern standardizes CNOT and J(a)J(0)J(b), verifies flow and strong determinism, and runs blind UBQC", () => {
+  const cnot = MbqcPattern.cnot().verify();
+  assert.equal(cnot.isStandardized, true);
+  assert.equal(cnot.isStronglyDeterministic, true);
+  assert.equal(cnot.totalBranches, 4);
+  assert.ok(Math.abs(cnot.minBranchFidelity - 1.0) < 1e-8);
+
+  const composed = MbqcPattern.composeJ(Math.PI / 3, Math.PI / 5).verify();
+  assert.equal(composed.isStandardized, true);
+  assert.equal(composed.hasCausalFlow, true);
+  assert.equal(composed.isStronglyDeterministic, true);
+  assert.equal(composed.totalBranches, 8);
+
+  const blind = MbqcPattern.phaseGate(Math.PI / 4).runBlind(42);
+  assert.ok(Math.abs(blind.correctnessFidelity - 1.0) < 1e-8);
+  assert.ok(blind.blindnessTraceDistance < 1e-10);
+});
+
+test("runVubqcVerification accepts honest Bob (100%) and rejects cheating Bob", () => {
+  const honest = runVubqcVerification({ rows: 2, cols: 5, trapVertex: 2, rounds: 25, cheatProbability: 0, seed: 7 });
+  assert.equal(honest.accepted, true);
+  assert.equal(honest.trapsPassed, 25);
+  assert.equal(honest.trapsFailed, 0);
+
+  const cheater = runVubqcVerification({ rows: 2, cols: 5, trapVertex: 2, rounds: 25, cheatProbability: 0.5, seed: 7 });
+  assert.equal(cheater.accepted, false);
+  assert.ok(cheater.trapsFailed > 0);
 });

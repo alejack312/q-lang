@@ -11,12 +11,22 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends q_lang, std::env, std::fs, std::path::Path, std::process
 
+use q_lang::codegen::qasm::emit_openqasm3;
 use q_lang::ir::circuit::ReadoutKind;
+use q_lang::ir::graph::Graph;
+use q_lang::mbqc::blind::{run_ubqc_protocol1, run_vubqc_verification};
+use q_lang::mbqc::calculus::{OpenGraph, Pattern};
+use q_lang::mbqc::graph_state::{
+    build_graph_state_circuit, stabilizer_generators, verify_graph_state_stabilizers,
+};
+use q_lang::mbqc::simulator::verify_strong_determinism;
 use q_lang::qit::channel::{Povm, QuantumChannel};
 use q_lang::qit::state::DensityMatrix;
 use q_lang::simulator::complex::Complex;
 use q_lang::simulator::sampler::{SimulationReport, DEFAULT_SEED};
+use q_lang::simulator::statevector::Statevector;
 use q_lang::{check_source, compile_and_run, compile_and_verify, compile_source};
+use std::collections::BTreeSet;
 use std::env;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::fs;
@@ -42,6 +52,7 @@ fn main() {
         "emit-ts" => handle_emit_ts(&args[1..]),
         "verify" => handle_verify(&args[1..]),
         "qit" => handle_qit(&args[1..]),
+        "mbqc" => handle_mbqc(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -65,7 +76,8 @@ fn print_usage() {
          \tqlang qasm <file.ql | --code \"...\">\n\
          \tqlang emit-ts <file.ql> [--out <file.ts>]\n\
          \tqlang verify <file.ql>\n\
-         \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]"
+         \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\
+         \tqlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]"
     );
 }
 
@@ -587,4 +599,275 @@ fn get_flag_f64(args: &[String], flag: &str) -> Result<Option<f64>, String> {
             .map_err(|_| format!("Invalid float for {}: '{}'", flag, raw)),
         None => Ok(None),
     }
+}
+
+/// Parses an optional unsigned integer CLI flag value.
+///
+/// @param args CLI argument slice.
+/// @param flag Exact flag string (e.g., `"--rounds"`).
+/// @return `Ok(Some(usize))`, `Ok(None)`, or `Err(String)`.
+fn get_flag_usize(args: &[String], flag: &str) -> Result<Option<usize>, String> {
+    match get_flag_value(args, flag) {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("Invalid integer for {}: '{}'", flag, raw)),
+        None => Ok(None),
+    }
+}
+
+/// Parses an optional `u64` CLI flag value.
+///
+/// @param args CLI argument slice.
+/// @param flag Exact flag string (e.g., `"--seed"`).
+/// @return `Ok(Some(u64))`, `Ok(None)`, or `Err(String)`.
+fn get_flag_u64(args: &[String], flag: &str) -> Result<Option<u64>, String> {
+    match get_flag_value(args, flag) {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("Invalid u64 for {}: '{}'", flag, raw)),
+        None => Ok(None),
+    }
+}
+
+/// Dispatches `qlang mbqc` subcommands for graph states, Measurement Calculus, UBQC, and VUBQC.
+///
+/// @param args Arguments following `mbqc`.
+/// @return `Ok(())` or `Err(String)`.
+fn handle_mbqc(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: qlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]".to_string());
+    }
+    match args[0].as_str() {
+        "graph-state" => handle_mbqc_graph_state(&args[1..]),
+        "pattern" => handle_mbqc_pattern(&args[1..]),
+        "ubqc" => handle_mbqc_ubqc(&args[1..]),
+        "vubqc" => handle_mbqc_vubqc(&args[1..]),
+        other => Err(format!("Unknown mbqc subcommand '{}'", other)),
+    }
+}
+
+/// Synthesizes a graph state $|G\rangle$, verifies all $|V|$ stabilizer generators, and emits OpenQASM 3.0.
+///
+/// @param args Flags describing graph family (`--kind`, `--n`, `--rows`, `--cols`, `--edges`).
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_mbqc_graph_state(args: &[String]) -> Result<(), String> {
+    let graph = build_cli_graph(args)?;
+    let circuit = build_graph_state_circuit("graph_state", &graph);
+    let state = Statevector::simulate(&circuit)?;
+    let generators = stabilizer_generators(&graph);
+    let expectations = verify_graph_state_stabilizers(&graph, &state, 1e-10)?;
+    let qasm = emit_openqasm3(&circuit);
+
+    let stab_json: Vec<String> = generators
+        .iter()
+        .zip(expectations.iter())
+        .map(|(gen, &exp_val)| {
+            format!(
+                "{{\"generator\":\"{}\",\"expectation\":{:.10}}}",
+                gen.to_compact_label(),
+                exp_val
+            )
+        })
+        .collect();
+
+    println!(
+        "{{\"numVertices\":{},\"numEdges\":{},\"allStabilizersVerified\":true,\"stabilizers\":[{}],\"openQasm3\":\"{}\"}}",
+        graph.get_num_vertices(),
+        graph.get_num_edges(),
+        stab_json.join(","),
+        escape_cli_json(&qasm)
+    );
+    Ok(())
+}
+
+/// Builds, standardizes, flow-checks, and verifies strong determinism for an MBQC pattern.
+///
+/// @param args Flags `--gate <hadamard|j|phase|cnot|j-compose>`, optional `--alpha`, `--beta`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_mbqc_pattern(args: &[String]) -> Result<(), String> {
+    let gate = get_flag_value(args, "--gate").ok_or("Missing --gate flag")?;
+    let alpha = get_flag_f64(args, "--alpha")?.unwrap_or(0.0);
+    let beta = get_flag_f64(args, "--beta")?.unwrap_or(0.0);
+    let pattern = build_named_mbqc_pattern(&gate, alpha, beta)?;
+
+    let in_dim = 1usize << pattern.get_inputs().len();
+    let probe_ket = make_probe_ket(in_dim);
+    let det = verify_strong_determinism(&pattern, &probe_ket)?;
+
+    let resource_graph = pattern.extract_resource_graph()?;
+    let open = OpenGraph::new(
+        resource_graph,
+        pattern.get_inputs().iter().copied().collect::<BTreeSet<_>>(),
+        pattern.get_outputs().iter().copied().collect::<BTreeSet<_>>(),
+    )?;
+    let has_flow = open.find_flow().is_ok();
+
+    println!(
+        "{{\"gate\":\"{}\",\"numQubits\":{},\"isStandardized\":{},\"hasCausalFlow\":{},\"totalBranches\":{},\"totalProbability\":{:.10},\"minBranchFidelity\":{:.10},\"isStronglyDeterministic\":{},\"calculus\":\"{}\"}}",
+        gate,
+        pattern.get_num_qubits(),
+        pattern.is_standardized(),
+        has_flow,
+        det.get_total_branches(),
+        det.get_total_probability(),
+        det.get_min_branch_fidelity(),
+        det.is_strongly_deterministic(),
+        escape_cli_json(&pattern.format_calculus())
+    );
+    Ok(())
+}
+
+/// Runs UBQC Protocol 1 on a standardized MBQC pattern and reports correctness and blindness metrics.
+///
+/// @param args Flags `--gate`, optional `--alpha`, `--beta`, `--seed`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_mbqc_ubqc(args: &[String]) -> Result<(), String> {
+    let gate = get_flag_value(args, "--gate").ok_or("Missing --gate flag")?;
+    let alpha = get_flag_f64(args, "--alpha")?.unwrap_or(0.0);
+    let beta = get_flag_f64(args, "--beta")?.unwrap_or(0.0);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let pattern = build_named_mbqc_pattern(&gate, alpha, beta)?;
+    let probe_ket = make_probe_ket(1usize << pattern.get_inputs().len());
+    let report = run_ubqc_protocol1(&pattern, &probe_ket, seed)?;
+
+    let angles_json: Vec<String> = report
+        .get_announced_angles()
+        .iter()
+        .map(|(q, ang)| format!("\"{}\":{:.10}", q, ang))
+        .collect();
+    println!(
+        "{{\"gate\":\"{}\",\"correctnessFidelity\":{:.12},\"blindnessTraceDistance\":{:.12},\"announcedAngles\":{{{}}}}}",
+        gate,
+        report.get_correctness_fidelity(),
+        report.get_blindness_trace_distance(),
+        angles_json.join(",")
+    );
+    Ok(())
+}
+
+/// Runs VUBQC trap-and-dummy verification rounds on a brickwork graph.
+///
+/// @param args Flags `--rows`, `--cols`, `--trap`, `--rounds`, `--cheat`, optional `--seed`.
+/// @return `Ok(())` printing JSON to stdout, or `Err(String)`.
+fn handle_mbqc_vubqc(args: &[String]) -> Result<(), String> {
+    let rows = get_flag_usize(args, "--rows")?.unwrap_or(2);
+    let cols = get_flag_usize(args, "--cols")?.unwrap_or(5);
+    let trap = get_flag_usize(args, "--trap")?.unwrap_or(2);
+    let rounds = get_flag_usize(args, "--rounds")?.unwrap_or(20);
+    let cheat = get_flag_f64(args, "--cheat")?.unwrap_or(0.0);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let graph = Graph::brickwork(rows, cols)?;
+    let report = run_vubqc_verification(&graph, trap, rounds, cheat, seed)?;
+    println!(
+        "{{\"rows\":{},\"cols\":{},\"trapVertex\":{},\"numRounds\":{},\"trapsPassed\":{},\"trapsFailed\":{},\"accepted\":{},\"cheatProbability\":{:.6}}}",
+        rows,
+        cols,
+        trap,
+        report.get_num_rounds(),
+        report.get_traps_passed(),
+        report.get_traps_failed(),
+        report.is_accepted(),
+        report.get_cheat_probability()
+    );
+    Ok(())
+}
+
+/// Builds a `Graph` from CLI flags (`--kind complete|cycle|hypercube|brickwork|edges`).
+///
+/// @param args CLI flag slice.
+/// @return Constructed `Graph` or `Err(String)`.
+fn build_cli_graph(args: &[String]) -> Result<Graph, String> {
+    let kind = get_flag_value(args, "--kind").ok_or("Missing --kind flag")?;
+    match kind.as_str() {
+        "complete" => Graph::complete(get_flag_usize(args, "--n")?.ok_or("Missing --n")?),
+        "cycle" => Graph::cycle(get_flag_usize(args, "--n")?.ok_or("Missing --n")?),
+        "hypercube" => Graph::hypercube(get_flag_usize(args, "--n")?.ok_or("Missing --n")?),
+        "brickwork" => {
+            let rows = get_flag_usize(args, "--rows")?.ok_or("Missing --rows")?;
+            let cols = get_flag_usize(args, "--cols")?.ok_or("Missing --cols")?;
+            Graph::brickwork(rows, cols)
+        }
+        "edges" => {
+            let n = get_flag_usize(args, "--n")?.ok_or("Missing --n")?;
+            let raw = get_flag_value(args, "--edges").unwrap_or_default();
+            let mut edges = Vec::new();
+            for pair in raw.split(',').filter(|s| !s.trim().is_empty()) {
+                let parts: Vec<&str> = pair.split('-').collect();
+                if parts.len() != 2 {
+                    return Err(format!("Invalid edge token '{}', expected u-v", pair));
+                }
+                let u = parts[0]
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid vertex '{}'", parts[0]))?;
+                let v = parts[1]
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid vertex '{}'", parts[1]))?;
+                edges.push((u, v));
+            }
+            Graph::from_edges(n, &edges)
+        }
+        other => Err(format!("Unknown graph kind '{}'", other)),
+    }
+}
+
+/// Builds one of the canonical standardized MBQC patterns (`hadamard`, `j`, `phase`, `cnot`, `j-compose`).
+///
+/// @param gate Gate name.
+/// @param alpha Primary rotation angle in radians.
+/// @param beta Secondary angle for `j-compose` ($J(\alpha) \circ J(0) \circ J(\beta) = J(\alpha+\beta)$).
+/// @return Standardized `Pattern` or `Err(String)`.
+fn build_named_mbqc_pattern(gate: &str, alpha: f64, beta: f64) -> Result<Pattern, String> {
+    match gate {
+        "hadamard" => Ok(Pattern::hadamard()),
+        "j" => Ok(Pattern::j_gate(alpha)),
+        "phase" => Pattern::phase_gate(alpha),
+        "cnot" => Pattern::cnot(),
+        "j-compose" => {
+            // Note 03 identity: J(alpha) J(0) J(beta) = J(alpha + beta).
+            let step1 = Pattern::compose_serial(&Pattern::j_gate(beta), &Pattern::hadamard())?;
+            let step2 = Pattern::compose_serial(&step1, &Pattern::j_gate(alpha))?;
+            step2.standardize()
+        }
+        other => Err(format!("Unknown MBQC pattern '{}'", other)),
+    }
+}
+
+/// Creates a normalized non-trivial complex probe ket of length `dim` for determinism checks.
+///
+/// @param dim Hilbert space dimension $2^{|I|}$.
+/// @return Normalized `Vec<Complex>`.
+fn make_probe_ket(dim: usize) -> Vec<Complex> {
+    let mut ket: Vec<Complex> = (0..dim)
+        .map(|i| Complex::new((i as f64) + 1.0, 0.5 * ((i % 2) as f64)))
+        .collect();
+    let norm = ket.iter().map(|z| z.norm_sq()).sum::<f64>().sqrt();
+    for z in &mut ket {
+        *z = z.scale(1.0 / norm);
+    }
+    ket
+}
+
+/// Escapes quotes, backslashes, and newlines for JSON string values in CLI output.
+///
+/// @param raw Raw string.
+/// @return JSON-escaped string.
+fn escape_cli_json(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
 }

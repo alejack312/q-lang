@@ -13,6 +13,7 @@ use crate::desugar::algorithms::{
 };
 use crate::ir::circuit::{Circuit, Gate, QubitId, Readout, ReadoutKind};
 use crate::ir::graph::Graph;
+use crate::mbqc::graph_state::emit_graph_state_into;
 use crate::syntax::ast::{
     BinaryOp, CallArgument, CircuitDecl, Expr, Program, Statement, UnaryOp,
 };
@@ -588,6 +589,11 @@ impl Lowerer {
                 let dim = self.expect_usize(arguments[0].get_value(), "dimension", span)?;
                 Graph::hypercube(dim).map_err(|msg| LowerError::new(msg, span))?
             }
+            "brickwork" => {
+                let rows = self.expect_usize(arguments[0].get_value(), "brickwork rows", span)?;
+                let cols = self.expect_usize(arguments[1].get_value(), "brickwork cols", span)?;
+                Graph::brickwork(rows, cols).map_err(|msg| LowerError::new(msg, span))?
+            }
             "fromEdges" => {
                 let n = self.expect_usize(arguments[0].get_value(), "vertex count", span)?;
                 let raw_edges = self.lower_expr(arguments[1].get_value(), None)?;
@@ -649,6 +655,10 @@ impl Lowerer {
                 )
                 .map_err(|msg| LowerError::new(msg, span))?;
                 Ok(CompileValue::ReadoutRef(name))
+            }
+            "toGraphState" => {
+                let reg = emit_graph_state_into(&mut self.circuit, graph);
+                Ok(CompileValue::QRegister(reg))
             }
             _ => Err(LowerError::new(
                 format!("Unknown Graph method '{}'", method),
