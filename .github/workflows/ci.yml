@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run Rust test suite (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+
+      - name: Build native release CLI
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release
+
+      - name: Build wasm32-unknown-unknown release module
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --lib --release --target wasm32-unknown-unknown
+
+      - name: Stage freshly compiled q_lang.wasm into SDK
+        shell: bash
+        run: |
+          mkdir -p packages/sdk/wasm
+          cp target/wasm32-unknown-unknown/release/q_lang.wasm packages/sdk/wasm/q_lang.wasm
+
+      - name: Run TypeScript SDK & WebAssembly test suite
+        run: node --test packages/sdk/tests/sdk.test.ts

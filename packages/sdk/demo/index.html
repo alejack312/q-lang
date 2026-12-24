@@ -172,10 +172,22 @@
       editorEl.value = PRESETS[presetEl.value];
     });
 
+    async function fetchWasmBytes() {
+      const candidates = ["./wasm/q_lang.wasm", "../wasm/q_lang.wasm"];
+      let lastStatus = "unknown";
+      for (const path of candidates) {
+        const resp = await fetch(path);
+        if (resp.ok) {
+          return await resp.arrayBuffer();
+        }
+        lastStatus = `${path} -> HTTP ${resp.status}`;
+      }
+      throw new Error(`Could not load q_lang.wasm (${lastStatus})`);
+    }
+
     let wasmExports = null;
     try {
-      const resp = await fetch("../wasm/q_lang.wasm");
-      const bytes = await resp.arrayBuffer();
+      const bytes = await fetchWasmBytes();
       const { instance } = await WebAssembly.instantiate(bytes, {});
       wasmExports = instance.exports;
       const ver = TEXT_DECODER.decode(
@@ -190,7 +202,7 @@
     } catch (err) {
       statusEl.textContent = "Failed to load q_lang.wasm";
       outputEl.className = "error";
-      outputEl.textContent = String(err) + "\n\nServe packages/sdk over HTTP (e.g., `npx serve packages/sdk`) to load .wasm in a browser.";
+      outputEl.textContent = String(err) + "\n\nServe packages/sdk over HTTP (e.g., `npx serve packages/sdk`) to load .wasm locally.";
     }
 
     function runAction(args) {

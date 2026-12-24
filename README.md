@@ -1,5 +1,10 @@
 # q-lang — A High-Level Open-Source Quantum Programming Language
 
+[![CI](https://github.com/alejack312/q-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/alejack312/q-lang/actions/workflows/ci.yml)
+[![Playground](https://github.com/alejack312/q-lang/actions/workflows/pages.yml/badge.svg)](https://alejack312.github.io/q-lang/)
+
+> **Live WebAssembly Browser Playground:** https://alejack312.github.io/q-lang/
+
 ## Project Details
 
 - **Project Name:** `q-lang` (working title; file extension `.ql`)
