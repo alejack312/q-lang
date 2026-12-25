@@ -12,7 +12,7 @@
 //! @author Ramiro Labs / q-lang contributors
 //! @depends ir::circuit, ir::param, qit::matrix, simulator::complex, transpile::target
 
-use crate::ir::circuit::{Amplitude, Circuit, Gate, QubitId};
+use crate::ir::circuit::{Amplitude, Circuit, Gate, Op, QubitId};
 use crate::ir::param::AngleExpr;
 use crate::qit::matrix::Matrix;
 use crate::simulator::complex::Complex;
@@ -544,120 +544,294 @@ pub fn synthesize_unitary_matrix(
 
 /// Lowers every opaque or composite gate in `circuit` into pure elementary gates `{H, X, Y, Z, S, Sdg, T, Tdg, Rx, Ry, Rz, Cx}`.
 ///
+/// Recurses cleanly over structured `Op` control flow (`MeasureBit`, `Reset`, `IfBit`, `WhileBit`),
+/// preserving classical bits, symbolic parameters, readouts, and uncomputed ancillas.
 /// Emits zero `StatePrep`, `UnitaryMatrix`, `Ccx`, `Swap`, `CPhase`, `Phase`, or `Cz` gates.
 ///
-/// @param circuit Input Core Quantum IR `Circuit`.
-/// @return `Ok(Circuit)` containing exclusively elementary gates, or `Err(String)` on non-unitary ops.
+/// @param circuit Input Core Quantum IR `Circuit` (static or dynamic).
+/// @return `Ok(Circuit)` containing exclusively elementary gates, or `Err(String)` on non-unitary channels.
 pub fn lower_to_elementary(circuit: &Circuit) -> Result<Circuit, String> {
-    let mut lowered = Vec::with_capacity(circuit.get_gates().len());
-    for gate in circuit.get_gates() {
-        match gate {
-            Gate::H(_)
-            | Gate::X(_)
-            | Gate::Y(_)
-            | Gate::Z(_)
-            | Gate::S(_)
-            | Gate::Sdg(_)
-            | Gate::T(_)
-            | Gate::Tdg(_)
-            | Gate::Rx(_, _)
-            | Gate::Ry(_, _)
-            | Gate::Rz(_, _)
-            | Gate::RxParam(_, _)
-            | Gate::RyParam(_, _)
-            | Gate::RzParam(_, _)
-            | Gate::Cx { .. } => lowered.push(gate.clone()),
-
-            Gate::Phase(q, theta) => {
-                lowered.push(Gate::Rz(*q, *theta));
-            }
-            Gate::PhaseParam(q, angle) => {
-                lowered.push(Gate::RzParam(*q, angle.clone()));
-            }
-            Gate::Cz { control, target } => {
-                lowered.push(Gate::H(*target));
-                lowered.push(Gate::Cx {
-                    control: *control,
-                    target: *target,
-                });
-                lowered.push(Gate::H(*target));
-            }
-            Gate::CPhase {
-                control,
-                target,
-                angle,
-            } => {
-                emit_cphase_elementary(*control, *target, *angle, &mut lowered);
-            }
-            Gate::CPhaseParam {
-                control,
-                target,
-                angle,
-            } => {
-                emit_cphase_param_elementary(*control, *target, angle, &mut lowered);
-            }
-            Gate::Swap(a, b) => {
-                emit_swap_cx(*a, *b, &mut lowered);
-            }
-            Gate::Ccx {
-                control_a,
-                control_b,
-                target,
-            } => {
-                emit_toffoli_elementary(*control_a, *control_b, *target, &mut lowered);
-            }
-            Gate::StatePrep {
-                qubits, amplitudes, ..
-            } => {
-                let synth = synthesize_state_prep(qubits, amplitudes)?;
-                lowered.extend(synth);
-            }
-            Gate::UnitaryMatrix {
-                qubits,
-                dimension,
-                entries,
-                ..
-            } => {
-                let synth = synthesize_unitary_matrix(qubits, *dimension, entries)?;
-                lowered.extend(synth);
-            }
-            Gate::Channel { label, .. } => {
-                return Err(format!(
-                    "Cannot transpile non-unitary channel '{}' to unitary hardware gates",
-                    label
-                ));
-            }
-            Gate::DensityPrep { label, .. } => {
-                return Err(format!(
-                    "Cannot transpile mixed-state DensityPrep '{}' to unitary hardware gates",
-                    label
-                ));
-            }
-        }
-    }
-
-    Ok(Circuit::from_parts(
+    let lowered_ops = lower_ops_to_elementary(circuit.get_ops())?;
+    Ok(Circuit::from_ops_with_ancillas(
         circuit.get_name().to_string(),
         circuit.get_num_qubits(),
-        lowered,
+        circuit.get_num_cbits(),
+        lowered_ops,
         circuit.get_readouts().to_vec(),
+        circuit.get_uncomputed_ancillas().to_vec(),
     )
     .with_params(circuit.get_params().to_vec()))
 }
 
-/// Translates an elementary/routed `circuit` strictly into `basis`, fusing adjacent 1-qubit runs.
+/// Recursively lowers every `Gate` inside `ops` into elementary gates while preserving dynamic control flow.
 ///
-/// Decomposes any remaining `Swap` gates into 3 native 2-qubit gates, converts `Cx <-> Cz` when
-/// targeting `IbmHeron`, collapses consecutive 1-qubit gates per qubit into minimal native pulses,
-/// and cancels adjacent self-inverse 2-qubit pairs exposed by 1-qubit fusion.
+/// @param ops Slice of structured IR `Op` instructions.
+/// @return `Ok(Vec<Op>)` with all composite/opaque gates lowered, or `Err(String)` on channels.
+fn lower_ops_to_elementary(ops: &[Op]) -> Result<Vec<Op>, String> {
+    let mut lowered = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            Op::Gate(gate) => {
+                let mut elem_gates = Vec::new();
+                lower_single_gate_to_elementary(gate, &mut elem_gates)?;
+                lowered.extend(elem_gates.into_iter().map(Op::Gate));
+            }
+            Op::MeasureBit { qubit, target } => {
+                lowered.push(Op::MeasureBit {
+                    qubit: *qubit,
+                    target: *target,
+                });
+            }
+            Op::Reset(qubit) => {
+                lowered.push(Op::Reset(*qubit));
+            }
+            Op::IfBit {
+                condition,
+                then_ops,
+                else_ops,
+            } => {
+                let lowered_then = lower_ops_to_elementary(then_ops)?;
+                let lowered_else = lower_ops_to_elementary(else_ops)?;
+                lowered.push(Op::IfBit {
+                    condition: condition.clone(),
+                    then_ops: lowered_then,
+                    else_ops: lowered_else,
+                });
+            }
+            Op::WhileBit {
+                condition,
+                max_iterations,
+                body,
+            } => {
+                let lowered_body = lower_ops_to_elementary(body)?;
+                lowered.push(Op::WhileBit {
+                    condition: condition.clone(),
+                    max_iterations: *max_iterations,
+                    body: lowered_body,
+                });
+            }
+        }
+    }
+    Ok(lowered)
+}
+
+/// Lowers one `Gate` into elementary gates appended to `lowered`.
 ///
-/// @param circuit Routed or elementary `Circuit`.
+/// @param gate Input Core Quantum IR `Gate`.
+/// @param lowered Destination elementary gate buffer.
+/// @return `Ok(())` or `Err(String)` on non-unitary channels or invalid blocks.
+fn lower_single_gate_to_elementary(gate: &Gate, lowered: &mut Vec<Gate>) -> Result<(), String> {
+    match gate {
+        Gate::H(_)
+        | Gate::X(_)
+        | Gate::Y(_)
+        | Gate::Z(_)
+        | Gate::S(_)
+        | Gate::Sdg(_)
+        | Gate::T(_)
+        | Gate::Tdg(_)
+        | Gate::Rx(_, _)
+        | Gate::Ry(_, _)
+        | Gate::Rz(_, _)
+        | Gate::RxParam(_, _)
+        | Gate::RyParam(_, _)
+        | Gate::RzParam(_, _)
+        | Gate::Cx { .. } => lowered.push(gate.clone()),
+
+        Gate::Phase(q, theta) => {
+            lowered.push(Gate::Rz(*q, *theta));
+        }
+        Gate::PhaseParam(q, angle) => {
+            lowered.push(Gate::RzParam(*q, angle.clone()));
+        }
+        Gate::Cz { control, target } => {
+            lowered.push(Gate::H(*target));
+            lowered.push(Gate::Cx {
+                control: *control,
+                target: *target,
+            });
+            lowered.push(Gate::H(*target));
+        }
+        Gate::CPhase {
+            control,
+            target,
+            angle,
+        } => {
+            emit_cphase_elementary(*control, *target, *angle, lowered);
+        }
+        Gate::CPhaseParam {
+            control,
+            target,
+            angle,
+        } => {
+            emit_cphase_param_elementary(*control, *target, angle, lowered);
+        }
+        Gate::Swap(a, b) => {
+            emit_swap_cx(*a, *b, lowered);
+        }
+        Gate::Ccx {
+            control_a,
+            control_b,
+            target,
+        } => {
+            emit_toffoli_elementary(*control_a, *control_b, *target, lowered);
+        }
+        Gate::StatePrep {
+            qubits, amplitudes, ..
+        } => {
+            let synth = synthesize_state_prep(qubits, amplitudes)?;
+            lowered.extend(synth);
+        }
+        Gate::UnitaryMatrix {
+            qubits,
+            dimension,
+            entries,
+            ..
+        } => {
+            let synth = synthesize_unitary_matrix(qubits, *dimension, entries)?;
+            lowered.extend(synth);
+        }
+        Gate::Channel { label, .. } => {
+            return Err(format!(
+                "Cannot transpile non-unitary channel '{}' to unitary hardware gates",
+                label
+            ));
+        }
+        Gate::DensityPrep { label, .. } => {
+            return Err(format!(
+                "Cannot transpile mixed-state DensityPrep '{}' to unitary hardware gates",
+                label
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Translates an elementary/routed `circuit` strictly into `basis`, fusing adjacent 1-qubit runs per basic block.
+///
+/// Recurses over structured `Op` control flow without commuting gates across mid-circuit
+/// measurements, resets, conditionals, or loops. Decomposes any remaining `Swap` gates into 3
+/// native 2-qubit gates, converts `Cx <-> Cz` when targeting `IbmHeron`, collapses consecutive
+/// 1-qubit gates per qubit into minimal native pulses, and cancels adjacent self-inverse 2-qubit pairs.
+///
+/// @param circuit Routed or elementary `Circuit` (static or dynamic).
 /// @param basis Target `NativeBasis`.
 /// @return `Ok(Circuit)` where every gate satisfies `basis.is_gate_native(gate)`.
 pub fn translate_to_native_basis(circuit: &Circuit, basis: NativeBasis) -> Result<Circuit, String> {
+    let num_qubits = circuit.get_num_qubits();
+    let translated_ops = translate_ops_to_native_basis(circuit.get_ops(), num_qubits, basis)?;
+
+    Ok(Circuit::from_ops_with_ancillas(
+        circuit.get_name().to_string(),
+        num_qubits,
+        circuit.get_num_cbits(),
+        translated_ops,
+        circuit.get_readouts().to_vec(),
+        circuit.get_uncomputed_ancillas().to_vec(),
+    )
+    .with_params(circuit.get_params().to_vec()))
+}
+
+/// Recursively translates contiguous `Op::Gate` basic blocks into `basis`, preserving dynamic ops.
+///
+/// @param ops Slice of structured IR `Op` instructions.
+/// @param num_qubits Total qubit count for 1-qubit fusion buffers.
+/// @param basis Target `NativeBasis`.
+/// @return `Ok(Vec<Op>)` with every gate native to `basis`, or `Err(String)`.
+fn translate_ops_to_native_basis(
+    ops: &[Op],
+    num_qubits: usize,
+    basis: NativeBasis,
+) -> Result<Vec<Op>, String> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut gate_block = Vec::new();
+
+    for op in ops {
+        match op {
+            Op::Gate(gate) => gate_block.push(gate.clone()),
+            Op::MeasureBit { qubit, target } => {
+                if !gate_block.is_empty() {
+                    let translated =
+                        translate_gate_block_to_native_basis(&gate_block, num_qubits, basis)?;
+                    out.extend(translated.into_iter().map(Op::Gate));
+                    gate_block.clear();
+                }
+                out.push(Op::MeasureBit {
+                    qubit: *qubit,
+                    target: *target,
+                });
+            }
+            Op::Reset(qubit) => {
+                if !gate_block.is_empty() {
+                    let translated =
+                        translate_gate_block_to_native_basis(&gate_block, num_qubits, basis)?;
+                    out.extend(translated.into_iter().map(Op::Gate));
+                    gate_block.clear();
+                }
+                out.push(Op::Reset(*qubit));
+            }
+            Op::IfBit {
+                condition,
+                then_ops,
+                else_ops,
+            } => {
+                if !gate_block.is_empty() {
+                    let translated =
+                        translate_gate_block_to_native_basis(&gate_block, num_qubits, basis)?;
+                    out.extend(translated.into_iter().map(Op::Gate));
+                    gate_block.clear();
+                }
+                let trans_then = translate_ops_to_native_basis(then_ops, num_qubits, basis)?;
+                let trans_else = translate_ops_to_native_basis(else_ops, num_qubits, basis)?;
+                out.push(Op::IfBit {
+                    condition: condition.clone(),
+                    then_ops: trans_then,
+                    else_ops: trans_else,
+                });
+            }
+            Op::WhileBit {
+                condition,
+                max_iterations,
+                body,
+            } => {
+                if !gate_block.is_empty() {
+                    let translated =
+                        translate_gate_block_to_native_basis(&gate_block, num_qubits, basis)?;
+                    out.extend(translated.into_iter().map(Op::Gate));
+                    gate_block.clear();
+                }
+                let trans_body = translate_ops_to_native_basis(body, num_qubits, basis)?;
+                out.push(Op::WhileBit {
+                    condition: condition.clone(),
+                    max_iterations: *max_iterations,
+                    body: trans_body,
+                });
+            }
+        }
+    }
+
+    if !gate_block.is_empty() {
+        let translated = translate_gate_block_to_native_basis(&gate_block, num_qubits, basis)?;
+        out.extend(translated.into_iter().map(Op::Gate));
+    }
+
+    Ok(out)
+}
+
+/// Translates one contiguous basic block of `Gate` instructions into `basis` with 1-qubit run fusion.
+///
+/// @param gates Contiguous `Gate` slice inside a single basic block.
+/// @param num_qubits Total qubit count.
+/// @param basis Target `NativeBasis`.
+/// @return `Ok(Vec<Gate>)` where every gate satisfies `basis.is_gate_native`.
+fn translate_gate_block_to_native_basis(
+    gates: &[Gate],
+    num_qubits: usize,
+    basis: NativeBasis,
+) -> Result<Vec<Gate>, String> {
     // 1. Expand Swap / composite gates and convert 2-qubit entangler to match basis.
-    let mut expanded = Vec::with_capacity(circuit.get_gates().len());
-    for gate in circuit.get_gates() {
+    let mut expanded = Vec::with_capacity(gates.len());
+    for gate in gates {
         match gate {
             Gate::Swap(a, b) => match basis {
                 NativeBasis::IbmHeron => {
@@ -792,7 +966,6 @@ pub fn translate_to_native_basis(circuit: &Circuit, basis: NativeBasis) -> Resul
 
     // 2. Iteratively fuse 1-qubit runs and cancel adjacent self-inverse 2-qubit gates.
     let mut current = expanded;
-    let num_qubits = circuit.get_num_qubits();
     for _ in 0..4 {
         let fused = if basis == NativeBasis::Elementary {
             // Preserve readable elementary Clifford/T gates while dropping identities.
@@ -813,13 +986,7 @@ pub fn translate_to_native_basis(circuit: &Circuit, basis: NativeBasis) -> Resul
         current = fuse_1q_runs_to_basis(&current, num_qubits, basis)?;
     }
 
-    Ok(Circuit::from_parts(
-        circuit.get_name().to_string(),
-        num_qubits,
-        current,
-        circuit.get_readouts().to_vec(),
-    )
-    .with_params(circuit.get_params().to_vec()))
+    Ok(current)
 }
 
 /// Synthesizes an $n$-qubit ($n \ge 3$) unitary via Gray-code Two-Level Givens decomposition.

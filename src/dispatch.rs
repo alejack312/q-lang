@@ -49,7 +49,7 @@ use crate::simulator::statevector::{
 };
 use crate::transpile::resource::estimate_resources;
 use crate::transpile::target::{HardwareTarget, NativeBasis};
-use crate::transpile::transpile_circuit;
+use crate::transpile::transpile_circuit_with_dd;
 use crate::verify::zx::verify_symbolic_equivalence;
 use crate::{
     check_source, compile_and_run_with_options, compile_source, compile_source_with_options,
@@ -1726,23 +1726,24 @@ fn escape_json_str(raw: &str) -> String {
     out
 }
 
-/// Handles `transpile --code "<ql>" [--name N] [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--qasm]`.
+/// Handles `transpile --code "<ql>" [--name N] [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--dd] [--qasm]`.
 ///
-/// Synthesizes all opaque unitaries/state-preps, routes via bidirectional SABRE onto the selected
-/// coupling map, translates to the target native basis, and returns either OpenQASM 3.0 (`--qasm`)
-/// or a JSON report with layout, SWAP count, resource metrics, and OpenQASM 3.0.
+/// Synthesizes all opaque unitaries/state-preps, routes via CFG-aware SABRE onto the selected
+/// coupling map, translates to the target native basis, optionally inserts dynamical decoupling
+/// refocusing pulses (`--dd`), and returns either OpenQASM 3.0 (`--qasm`) or a JSON report.
 ///
 /// @param args Arguments following `transpile`.
 /// @return OpenQASM 3.0 or JSON string, or `Err(String)`.
 fn handle_transpile(args: &[String]) -> Result<String, String> {
     let source = get_flag_value(args, "--code").ok_or_else(|| {
-        "Usage: qlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--qasm]".to_string()
+        "Usage: qlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--dd] [--qasm]".to_string()
     })?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
     let target_kind =
         get_flag_value(args, "--target").unwrap_or_else(|| "all-to-all".to_string());
     let basis_override = get_flag_value(args, "--basis");
     let options = parse_compile_options(args)?;
+    let enable_dd = args.iter().any(|a| a == "--dd");
     let emit_qasm_only = args.iter().any(|a| a == "--qasm");
 
     let compiled = compile_source_with_options(&name, &source, &options).map_err(|e| e.to_string())?;
@@ -1753,7 +1754,7 @@ fn handle_transpile(args: &[String]) -> Result<String, String> {
         circuit.get_num_qubits(),
     )?;
 
-    let outcome = transpile_circuit(circuit, &target)?;
+    let outcome = transpile_circuit_with_dd(circuit, &target, enable_dd)?;
     if emit_qasm_only {
         Ok(emit_openqasm3(outcome.get_circuit()))
     } else {

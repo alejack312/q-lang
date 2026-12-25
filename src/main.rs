@@ -58,7 +58,7 @@ fn print_usage() {
          \tqlang verify <file.ql | --code \"...\"> [--bind \"v0,v1,...\"] [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
          \tqlang verify-symbolic <file.ql | --code \"...\">\n\
          \tqlang param-shift <file.ql | --code \"...\"> --param <idx|name> --values \"v0,v1,...\" [--shift S] [--shots N] [--seed S]\n\
-         \tqlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--uncompute-strategy space|gate|balanced:<K>] [--qasm]\n\
+         \tqlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--uncompute-strategy space|gate|balanced:<K>] [--dd] [--qasm]\n\
          \tqlang resources <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--uncompute-strategy space|gate|balanced:<K>]\n\
          \tqlang pebble --steps <N> [--budget <K>] [--strategy space|gate|balanced:<K>]\n\
          \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\
