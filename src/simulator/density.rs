@@ -319,6 +319,15 @@ impl DensityState {
         self.dim
     }
 
+    /// Returns the complex matrix element $\rho_{\text{row}, \text{col}}$ (little-endian qubit order).
+    ///
+    /// @param row Row basis index in `0..self.get_dim()`.
+    /// @param col Column basis index in `0..self.get_dim()`.
+    /// @return Complex density-operator entry.
+    pub fn get_entry(&self, row: usize, col: usize) -> Complex {
+        self.entries[row * self.dim + col]
+    }
+
     /// Returns the real trace $\operatorname{Re}(\operatorname{Tr}(\rho))$ (equals $1.0$ for CPTP evolution).
     ///
     /// @return Real trace scalar.

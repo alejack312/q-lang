@@ -934,15 +934,33 @@ fn test_cross_milestone_composition_m1_m2_m3() {
         other => panic!("expected Semantic(EffectViolation), got {:?}", other),
     }
 
-    // 3. Static hardware transpiler cleanly rejects dynamic mid-circuit feedback circuits.
+    // 3. CFG-aware hardware transpiler routes dynamic mid-circuit feedback circuits cleanly.
     let dyn_src = fs::read_to_string("examples/dynamic_teleportation.ql")
         .expect("read dynamic_teleportation.ql");
     let dyn_output =
         compile_source("dynamic_teleportation", &dyn_src).expect("compile dynamic_teleportation");
     let dyn_circuit = dyn_output.get_optimized_circuit();
     assert!(dyn_circuit.is_dynamic());
-    let all_to_all = HardwareTarget::all_to_all(4).expect("all-to-all target");
-    let err = transpile_circuit(dyn_circuit, &all_to_all)
-        .expect_err("static transpiler must reject dynamic circuits");
-    assert!(err.contains("dynamic"));
+
+    for dyn_target in [
+        HardwareTarget::linear_chain(4).expect("linear chain 4q"),
+        HardwareTarget::heavy_hex_small(),
+    ] {
+        let dyn_outcome = transpile_circuit(dyn_circuit, &dyn_target)
+            .expect("CFG-aware transpiler must route dynamic_teleportation cleanly");
+        assert_hardware_compliance(dyn_outcome.get_circuit(), &dyn_target);
+        let dyn_fid = verify_transpiled_equivalence(
+            dyn_circuit,
+            dyn_outcome.get_circuit(),
+            dyn_outcome.get_final_layout(),
+            1e-6,
+        )
+        .expect("dynamic transpiled verification must succeed");
+        assert!(
+            dyn_fid > 0.999999,
+            "Dynamic transpiled fidelity on '{}' expected > 0.999999, got {}",
+            dyn_target.get_name(),
+            dyn_fid
+        );
+    }
 }
