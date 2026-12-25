@@ -10,9 +10,10 @@
 //! - 1-qubit run fusion and native basis translation for `Elementary`, `IbmEagle`, `IbmHeron`, and `IonQ`.
 //!
 //! @author Ramiro Labs / q-lang contributors
-//! @depends ir::circuit, qit::matrix, simulator::complex, transpile::target
+//! @depends ir::circuit, ir::param, qit::matrix, simulator::complex, transpile::target
 
 use crate::ir::circuit::{Amplitude, Circuit, Gate, QubitId};
+use crate::ir::param::AngleExpr;
 use crate::qit::matrix::Matrix;
 use crate::simulator::complex::Complex;
 use crate::transpile::target::NativeBasis;
@@ -562,10 +563,16 @@ pub fn lower_to_elementary(circuit: &Circuit) -> Result<Circuit, String> {
             | Gate::Rx(_, _)
             | Gate::Ry(_, _)
             | Gate::Rz(_, _)
+            | Gate::RxParam(_, _)
+            | Gate::RyParam(_, _)
+            | Gate::RzParam(_, _)
             | Gate::Cx { .. } => lowered.push(gate.clone()),
 
             Gate::Phase(q, theta) => {
                 lowered.push(Gate::Rz(*q, *theta));
+            }
+            Gate::PhaseParam(q, angle) => {
+                lowered.push(Gate::RzParam(*q, angle.clone()));
             }
             Gate::Cz { control, target } => {
                 lowered.push(Gate::H(*target));
@@ -581,6 +588,13 @@ pub fn lower_to_elementary(circuit: &Circuit) -> Result<Circuit, String> {
                 angle,
             } => {
                 emit_cphase_elementary(*control, *target, *angle, &mut lowered);
+            }
+            Gate::CPhaseParam {
+                control,
+                target,
+                angle,
+            } => {
+                emit_cphase_param_elementary(*control, *target, angle, &mut lowered);
             }
             Gate::Swap(a, b) => {
                 emit_swap_cx(*a, *b, &mut lowered);
@@ -627,7 +641,8 @@ pub fn lower_to_elementary(circuit: &Circuit) -> Result<Circuit, String> {
         circuit.get_num_qubits(),
         lowered,
         circuit.get_readouts().to_vec(),
-    ))
+    )
+    .with_params(circuit.get_params().to_vec()))
 }
 
 /// Translates an elementary/routed `circuit` strictly into `basis`, fusing adjacent 1-qubit runs.
@@ -712,6 +727,54 @@ pub fn translate_to_native_basis(circuit: &Circuit, basis: NativeBasis) -> Resul
                 }
             }
             Gate::Phase(q, theta) => expanded.push(Gate::Rz(*q, *theta)),
+            Gate::PhaseParam(q, angle) => expanded.push(Gate::RzParam(*q, angle.clone())),
+            Gate::CPhaseParam {
+                control,
+                target,
+                angle,
+            } => {
+                let mut tmp = Vec::new();
+                emit_cphase_param_elementary(*control, *target, angle, &mut tmp);
+                for g in tmp {
+                    if let Gate::Cx {
+                        control: c,
+                        target: t,
+                    } = g
+                    {
+                        if basis == NativeBasis::IbmHeron {
+                            emit_cx_as_cz(c, t, &mut expanded);
+                        } else {
+                            expanded.push(Gate::Cx {
+                                control: c,
+                                target: t,
+                            });
+                        }
+                    } else {
+                        expanded.push(g);
+                    }
+                }
+            }
+            Gate::RxParam(q, angle) => match basis {
+                NativeBasis::IbmEagle | NativeBasis::IbmHeron => {
+                    // Exact identity: Rx(theta) = Rz(-pi/2) Rx(pi/2) Rz(pi - theta) Rx(pi/2) Rz(-pi/2).
+                    expanded.push(Gate::Rz(*q, -FRAC_PI_2));
+                    expanded.push(Gate::Rx(*q, FRAC_PI_2));
+                    expanded.push(Gate::RzParam(*q, AngleExpr::constant(PI).sub(angle)));
+                    expanded.push(Gate::Rx(*q, FRAC_PI_2));
+                    expanded.push(Gate::Rz(*q, -FRAC_PI_2));
+                }
+                NativeBasis::Elementary | NativeBasis::IonQ => expanded.push(gate.clone()),
+            },
+            Gate::RyParam(q, angle) => match basis {
+                NativeBasis::IbmEagle | NativeBasis::IbmHeron => {
+                    // Exact identity: Ry(theta) = Rx(pi/2) Rz(pi - theta) Rx(pi/2) Rz(-pi).
+                    expanded.push(Gate::Rz(*q, -PI));
+                    expanded.push(Gate::Rx(*q, FRAC_PI_2));
+                    expanded.push(Gate::RzParam(*q, AngleExpr::constant(PI).sub(angle)));
+                    expanded.push(Gate::Rx(*q, FRAC_PI_2));
+                }
+                NativeBasis::Elementary | NativeBasis::IonQ => expanded.push(gate.clone()),
+            },
             Gate::StatePrep { .. } | Gate::UnitaryMatrix { .. } => {
                 return Err(
                     "translate_to_native_basis requires lower_to_elementary to run first".to_string(),
@@ -755,7 +818,8 @@ pub fn translate_to_native_basis(circuit: &Circuit, basis: NativeBasis) -> Resul
         num_qubits,
         current,
         circuit.get_readouts().to_vec(),
-    ))
+    )
+    .with_params(circuit.get_params().to_vec()))
 }
 
 /// Synthesizes an $n$-qubit ($n \ge 3$) unitary via Gray-code Two-Level Givens decomposition.
@@ -1143,6 +1207,30 @@ fn emit_cphase_elementary(control: QubitId, target: QubitId, angle: f64, out: &m
     out.push(Gate::Cx { control, target });
     out.push(Gate::Rz(control, half));
     out.push(Gate::Rz(target, half));
+}
+
+/// Emits an exact symbolic 2-CNOT `CPhaseParam(angle)` decomposition into `{RzParam, Cx}`.
+///
+/// Exact up to global phase $e^{i\theta/4}$:
+/// $CP(\theta) \simeq R_z(\theta/2)_c R_z(\theta/2)_t \text{CX}_{c,t} R_z(-\theta/2)_t \text{CX}_{c,t}$.
+///
+/// @param control Control `QubitId`.
+/// @param target Target `QubitId`.
+/// @param angle Symbolic `AngleExpr`.
+/// @param out Destination gate vector (mutated in-place).
+fn emit_cphase_param_elementary(
+    control: QubitId,
+    target: QubitId,
+    angle: &AngleExpr,
+    out: &mut Vec<Gate>,
+) {
+    let half = angle.scale(0.5);
+    let neg_half = angle.scale(-0.5);
+    out.push(Gate::Cx { control, target });
+    out.push(Gate::RzParam(target, neg_half));
+    out.push(Gate::Cx { control, target });
+    out.push(Gate::RzParam(control, half.clone()));
+    out.push(Gate::RzParam(target, half));
 }
 
 /// Fuses every consecutive run of 1-qubit gates on each wire into minimal native 1-qubit gates.

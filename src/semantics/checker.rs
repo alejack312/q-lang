@@ -376,6 +376,42 @@ impl TypeChecker {
                     moved_id,
                 );
             }
+            Statement::ParamDecl { name, count, span } => {
+                if self
+                    .scopes
+                    .last()
+                    .is_some_and(|frame| frame.contains_key(name))
+                {
+                    self.push_error(
+                        SemanticErrorKind::DuplicateDefinition,
+                        format!("Symbolic parameter '{}' is already declared in this scope", name),
+                        *span,
+                    );
+                }
+                let param_type = if let Some(count_expr) = count {
+                    let (count_ty, count_stage) = self.check_expr_staged(count_expr);
+                    if count_stage == ValueStage::Runtime {
+                        self.push_error(
+                            SemanticErrorKind::StageMismatch,
+                            "Symbolic parameter array length must be a compile-time Int",
+                            count_expr.get_span(),
+                        );
+                    } else if count_ty != Type::Int {
+                        self.push_error(
+                            SemanticErrorKind::TypeMismatch,
+                            format!(
+                                "Symbolic parameter array length must be Int, found {}",
+                                count_ty
+                            ),
+                            count_expr.get_span(),
+                        );
+                    }
+                    Type::Array(Box::new(Type::Param))
+                } else {
+                    Type::Param
+                };
+                self.define_binding(name.clone(), param_type);
+            }
             Statement::Assign { name, value, span } => {
                 let Some(existing) = self.lookup_binding(name).cloned() else {
                     self.push_error(
@@ -885,10 +921,10 @@ impl TypeChecker {
                         "Unary '-' cannot be applied to a runtime classical value",
                         span,
                     );
-                } else if !ty.is_numeric() {
+                } else if !ty.is_numeric() && ty != Type::Param {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
-                        format!("Unary '-' requires Int or Float, found {}", ty),
+                        format!("Unary '-' requires Int, Float, or Param, found {}", ty),
                         span,
                     );
                 }
@@ -937,6 +973,72 @@ impl TypeChecker {
                     );
                     return (Type::Int, ValueStage::Runtime);
                 }
+                if lhs == Type::Param || rhs == Type::Param {
+                    match op {
+                        BinaryOp::Add | BinaryOp::Sub => {
+                            let lhs_ok = lhs == Type::Param || lhs.is_numeric();
+                            let rhs_ok = rhs == Type::Param || rhs.is_numeric();
+                            if !lhs_ok || !rhs_ok {
+                                self.push_error(
+                                    SemanticErrorKind::TypeMismatch,
+                                    format!(
+                                        "Symbolic parameter arithmetic requires numeric or Param operands, found {} and {}",
+                                        lhs, rhs
+                                    ),
+                                    span,
+                                );
+                            }
+                            return (Type::Param, ValueStage::Comptime);
+                        }
+                        BinaryOp::Mul => {
+                            if lhs == Type::Param && rhs == Type::Param {
+                                self.push_error(
+                                    SemanticErrorKind::TypeMismatch,
+                                    "Non-linear parameter product is not supported: symbolic Param expressions must be affine linear",
+                                    span,
+                                );
+                            } else if !lhs.is_numeric() && !rhs.is_numeric() {
+                                self.push_error(
+                                    SemanticErrorKind::TypeMismatch,
+                                    format!(
+                                        "Symbolic Param can only be scaled by Int or Float, found {} and {}",
+                                        lhs, rhs
+                                    ),
+                                    span,
+                                );
+                            }
+                            return (Type::Param, ValueStage::Comptime);
+                        }
+                        BinaryOp::Div => {
+                            if rhs == Type::Param {
+                                self.push_error(
+                                    SemanticErrorKind::TypeMismatch,
+                                    "Cannot divide by symbolic Param: parameter expressions must be affine linear",
+                                    span,
+                                );
+                            } else if !rhs.is_numeric() {
+                                self.push_error(
+                                    SemanticErrorKind::TypeMismatch,
+                                    format!(
+                                        "Symbolic Param can only be divided by Int or Float, found {}",
+                                        rhs
+                                    ),
+                                    span,
+                                );
+                            }
+                            return (Type::Param, ValueStage::Comptime);
+                        }
+                        BinaryOp::Rem => {
+                            self.push_error(
+                                SemanticErrorKind::TypeMismatch,
+                                "Modulo '%' is not supported on symbolic Param expressions",
+                                span,
+                            );
+                            return (Type::Param, ValueStage::Comptime);
+                        }
+                        _ => {}
+                    }
+                }
                 if !lhs.is_numeric() || !rhs.is_numeric() {
                     self.push_error(
                         SemanticErrorKind::TypeMismatch,
@@ -970,6 +1072,14 @@ impl TypeChecker {
                 (Type::Bool, ValueStage::Comptime)
             }
             BinaryOp::Eq | BinaryOp::Neq => {
+                if lhs == Type::Param || rhs == Type::Param {
+                    self.push_error(
+                        SemanticErrorKind::TypeMismatch,
+                        "Cannot compare symbolic Param values at compile time",
+                        span,
+                    );
+                    return (Type::Bool, ValueStage::Comptime);
+                }
                 if (lhs == Type::Bit && rhs == Type::Int) || (lhs == Type::Int && rhs == Type::Bit) {
                     let int_expr = if lhs == Type::Int { left } else { right };
                     let int_stage = if lhs == Type::Int { lhs_stage } else { rhs_stage };
@@ -1122,7 +1232,7 @@ impl TypeChecker {
                 Type::Void
             }
             "rx" | "ry" | "rz" | "phase" => {
-                self.expect_positional_types(callee, arguments, &[Type::Qubit, Type::Float], span);
+                self.expect_positional_types(callee, arguments, &[Type::Qubit, Type::Param], span);
                 if let Some(arg) = arguments.first() {
                     self.check_single_qubit_gate_effects(callee, arg.get_value(), span);
                 }
@@ -1145,7 +1255,7 @@ impl TypeChecker {
                 self.expect_positional_types(
                     callee,
                     arguments,
-                    &[Type::Qubit, Type::Qubit, Type::Float],
+                    &[Type::Qubit, Type::Qubit, Type::Param],
                     span,
                 );
                 self.reject_duplicate_quantum_operands(
@@ -2055,7 +2165,7 @@ impl TypeChecker {
             }
             "rx" | "ry" | "rz" | "phase" => {
                 let op_label = format!("QRegister.{}", method);
-                self.expect_positional_types(&op_label, arguments, &[Type::Int, Type::Float], span);
+                self.expect_positional_types(&op_label, arguments, &[Type::Int, Type::Param], span);
                 self.check_register_single_gate_effects(receiver, method, arguments.first(), span);
                 Type::Void
             }
@@ -2063,7 +2173,7 @@ impl TypeChecker {
                 self.expect_positional_types(
                     "QRegister.cphase",
                     arguments,
-                    &[Type::Int, Type::Int, Type::Float],
+                    &[Type::Int, Type::Int, Type::Param],
                     span,
                 );
                 if arguments.len() >= 2 {
@@ -2321,7 +2431,7 @@ impl TypeChecker {
                 self.expect_positional_types(
                     &format!("Qubit.{}", method),
                     arguments,
-                    &[Type::Float],
+                    &[Type::Param],
                     span,
                 );
                 self.check_single_qubit_gate_effects(method, receiver, span);
@@ -2349,7 +2459,7 @@ impl TypeChecker {
                 self.expect_positional_types(
                     "Qubit.cphase",
                     arguments,
-                    &[Type::Qubit, Type::Float],
+                    &[Type::Qubit, Type::Param],
                     span,
                 );
                 self.reject_duplicate_receiver_and_args(

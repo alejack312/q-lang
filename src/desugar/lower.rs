@@ -21,6 +21,7 @@ use crate::ir::circuit::{
     Amplitude, CBitId, Circuit, ClassicalExpr, Gate, Op, QubitId, Readout, ReadoutKind,
 };
 use crate::ir::graph::Graph;
+use crate::ir::param::AngleExpr;
 use crate::mbqc::graph_state::emit_graph_state_into;
 use crate::qit::channel::{Povm, QuantumChannel};
 use crate::qit::matrix::Matrix;
@@ -93,6 +94,8 @@ impl std::error::Error for LowerError {}
 enum CompileValue {
     Int(i64),
     Float(f64),
+    Param(AngleExpr),
+    ParamArray(Vec<AngleExpr>),
     Bool(bool),
     Bit(CBitId),
     RuntimeBool(ClassicalExpr),
@@ -181,6 +184,27 @@ impl Lowerer {
             Statement::Let { name, value, .. } => {
                 let evaluated = self.lower_expr(value, Some(name))?;
                 self.define_value(name.clone(), evaluated);
+                Ok(None)
+            }
+            Statement::ParamDecl { name, count, span } => {
+                if let Some(count_expr) = count {
+                    let n = self.expect_int(count_expr, "parameter array length", *span)?;
+                    if n <= 0 {
+                        return Err(LowerError::new(
+                            format!("Symbolic parameter array length must be positive, got {}", n),
+                            *span,
+                        ));
+                    }
+                    let mut exprs = Vec::with_capacity(n as usize);
+                    for i in 0..(n as usize) {
+                        let id = self.circuit.allocate_param(format!("{}_{}", name, i));
+                        exprs.push(AngleExpr::param(id));
+                    }
+                    self.define_value(name.clone(), CompileValue::ParamArray(exprs));
+                } else {
+                    let id = self.circuit.allocate_param(name.clone());
+                    self.define_value(name.clone(), CompileValue::Param(AngleExpr::param(id)));
+                }
                 Ok(None)
             }
             Statement::Assign { name, value, span } => {
@@ -523,6 +547,7 @@ impl Lowerer {
         match (op, val) {
             (UnaryOp::Negate, CompileValue::Int(n)) => Ok(CompileValue::Int(-n)),
             (UnaryOp::Negate, CompileValue::Float(x)) => Ok(CompileValue::Float(-x)),
+            (UnaryOp::Negate, CompileValue::Param(expr)) => Ok(CompileValue::Param(expr.neg())),
             (UnaryOp::Not, CompileValue::Bool(b)) => Ok(CompileValue::Bool(!b)),
             (UnaryOp::Not, CompileValue::Bit(id)) => Ok(CompileValue::RuntimeBool(
                 ClassicalExpr::Not(Box::new(ClassicalExpr::Bit(id))),
@@ -649,6 +674,21 @@ impl Lowerer {
             (CompileValue::Float(a), CompileValue::Int(b)) => {
                 Self::fold_float_binary(op, a, b as f64, span)
             }
+            (CompileValue::Param(a), CompileValue::Param(b)) => {
+                Self::fold_param_binary(op, &a, &b, span)
+            }
+            (CompileValue::Param(a), CompileValue::Float(b)) => {
+                Self::fold_param_binary(op, &a, &AngleExpr::constant(b), span)
+            }
+            (CompileValue::Float(a), CompileValue::Param(b)) => {
+                Self::fold_param_binary(op, &AngleExpr::constant(a), &b, span)
+            }
+            (CompileValue::Param(a), CompileValue::Int(b)) => {
+                Self::fold_param_binary(op, &a, &AngleExpr::constant(b as f64), span)
+            }
+            (CompileValue::Int(a), CompileValue::Param(b)) => {
+                Self::fold_param_binary(op, &AngleExpr::constant(a as f64), &b, span)
+            }
             (CompileValue::Bool(a), CompileValue::Bool(b)) => match op {
                 BinaryOp::And => Ok(CompileValue::Bool(a && b)),
                 BinaryOp::Or => Ok(CompileValue::Bool(a || b)),
@@ -700,6 +740,59 @@ impl Lowerer {
         }
     }
 
+    /// Evaluates affine linear arithmetic over symbolic `AngleExpr` operands.
+    ///
+    /// @param op Binary operator (`+`, `-`, `*`, `/`).
+    /// @param lhs Left `AngleExpr` operand.
+    /// @param rhs Right `AngleExpr` operand.
+    /// @param span Source span.
+    /// @return Folded `CompileValue::Param` or `Err(LowerError)` on non-linear ops or division by zero.
+    fn fold_param_binary(
+        op: BinaryOp,
+        lhs: &AngleExpr,
+        rhs: &AngleExpr,
+        span: Span,
+    ) -> Result<CompileValue, LowerError> {
+        let expr = match op {
+            BinaryOp::Add => lhs.add(rhs),
+            BinaryOp::Sub => lhs.sub(rhs),
+            BinaryOp::Mul => {
+                if let Some(k) = lhs.as_constant() {
+                    rhs.scale(k)
+                } else if let Some(k) = rhs.as_constant() {
+                    lhs.scale(k)
+                } else {
+                    return Err(LowerError::new(
+                        "Non-linear product of symbolic parameters is not supported",
+                        span,
+                    ));
+                }
+            }
+            BinaryOp::Div => {
+                let Some(k) = rhs.as_constant() else {
+                    return Err(LowerError::new(
+                        "Cannot divide by a symbolic parameter",
+                        span,
+                    ));
+                };
+                if k == 0.0 {
+                    return Err(LowerError::new(
+                        "Division by zero in symbolic angle expression",
+                        span,
+                    ));
+                }
+                lhs.scale(1.0 / k)
+            }
+            _ => {
+                return Err(LowerError::new(
+                    "Unsupported binary operator on symbolic Param",
+                    span,
+                ));
+            }
+        };
+        Ok(CompileValue::Param(expr))
+    }
+
     /// Lowers direct calls: qubit constructors, elementary gates, `measure`, and user `circuit`s.
     ///
     /// @param callee Function/gate/circuit name.
@@ -749,14 +842,8 @@ impl Lowerer {
             }
             "rx" | "ry" | "rz" | "phase" => {
                 let q = self.expect_qubit(arguments[0].get_value(), span)?;
-                let angle = self.expect_float(arguments[1].get_value(), "angle", span)?;
-                let gate = match callee {
-                    "rx" => Gate::Rx(q, angle),
-                    "ry" => Gate::Ry(q, angle),
-                    "rz" => Gate::Rz(q, angle),
-                    _ => Gate::Phase(q, angle),
-                };
-                self.emit_gate(gate);
+                let angle = self.expect_angle(arguments[1].get_value(), "angle", span)?;
+                self.emit_gate(Self::make_rotation_gate(callee, q, angle));
                 Ok(CompileValue::Void)
             }
             "cx" | "cnot" | "cz" | "swap" => {
@@ -791,12 +878,8 @@ impl Lowerer {
                         span,
                     ));
                 }
-                let angle = self.expect_float(arguments[2].get_value(), "angle", span)?;
-                self.emit_gate(Gate::CPhase {
-                    control: q0,
-                    target: q1,
-                    angle,
-                });
+                let angle = self.expect_angle(arguments[2].get_value(), "angle", span)?;
+                self.emit_gate(Self::make_cphase_gate(q0, q1, angle));
                 Ok(CompileValue::Void)
             }
             "ccx" | "toffoli" => {
@@ -1113,6 +1196,13 @@ impl Lowerer {
             CompileValue::Array(items) => {
                 self.lower_array_method(&items, method, arguments, binding_hint, span)
             }
+            CompileValue::ParamArray(items) => match method {
+                "length" | "size" => Ok(CompileValue::Int(items.len() as i64)),
+                _ => Err(LowerError::new(
+                    format!("Unknown parameter array method '{}'", method),
+                    span,
+                )),
+            },
             CompileValue::QRegister(reg) => {
                 self.lower_register_method(&reg, method, arguments, binding_hint, span)
             }
@@ -1621,15 +1711,9 @@ impl Lowerer {
             }
             "rx" | "ry" | "rz" | "phase" => {
                 let idx = self.expect_register_index(arguments[0].get_value(), reg.len(), span)?;
-                let angle = self.expect_float(arguments[1].get_value(), "angle", span)?;
+                let angle = self.expect_angle(arguments[1].get_value(), "angle", span)?;
                 let q = reg[idx];
-                let gate = match method {
-                    "rx" => Gate::Rx(q, angle),
-                    "ry" => Gate::Ry(q, angle),
-                    "rz" => Gate::Rz(q, angle),
-                    _ => Gate::Phase(q, angle),
-                };
-                self.emit_gate(gate);
+                self.emit_gate(Self::make_rotation_gate(method, q, angle));
                 Ok(CompileValue::Void)
             }
             "cphase" => {
@@ -1641,12 +1725,8 @@ impl Lowerer {
                         span,
                     ));
                 }
-                let angle = self.expect_float(arguments[2].get_value(), "angle", span)?;
-                self.emit_gate(Gate::CPhase {
-                    control: reg[i0],
-                    target: reg[i1],
-                    angle,
-                });
+                let angle = self.expect_angle(arguments[2].get_value(), "angle", span)?;
+                self.emit_gate(Self::make_cphase_gate(reg[i0], reg[i1], angle));
                 Ok(CompileValue::Void)
             }
             "cx" | "cnot" | "cz" | "swap" => {
@@ -1797,14 +1877,8 @@ impl Lowerer {
                 Ok(CompileValue::Void)
             }
             "rx" | "ry" | "rz" | "phase" => {
-                let angle = self.expect_float(arguments[0].get_value(), "angle", span)?;
-                let gate = match method {
-                    "rx" => Gate::Rx(qubit, angle),
-                    "ry" => Gate::Ry(qubit, angle),
-                    "rz" => Gate::Rz(qubit, angle),
-                    _ => Gate::Phase(qubit, angle),
-                };
-                self.emit_gate(gate);
+                let angle = self.expect_angle(arguments[0].get_value(), "angle", span)?;
+                self.emit_gate(Self::make_rotation_gate(method, qubit, angle));
                 Ok(CompileValue::Void)
             }
             "cx" | "cnot" | "cz" | "swap" => {
@@ -1837,12 +1911,8 @@ impl Lowerer {
                         span,
                     ));
                 }
-                let angle = self.expect_float(arguments[1].get_value(), "angle", span)?;
-                self.emit_gate(Gate::CPhase {
-                    control: qubit,
-                    target: other,
-                    angle,
-                });
+                let angle = self.expect_angle(arguments[1].get_value(), "angle", span)?;
+                self.emit_gate(Self::make_cphase_gate(qubit, other, angle));
                 Ok(CompileValue::Void)
             }
             "ccx" | "toffoli" => {
@@ -2947,6 +3017,20 @@ impl Lowerer {
                     span,
                 )
             }),
+            CompileValue::ParamArray(items) => items
+                .get(idx)
+                .cloned()
+                .map(CompileValue::Param)
+                .ok_or_else(|| {
+                    LowerError::new(
+                        format!(
+                            "Parameter array index {} out of bounds (length {})",
+                            idx,
+                            items.len()
+                        ),
+                        span,
+                    )
+                }),
             _ => Err(LowerError::new("Target is not indexable", span)),
         }
     }
@@ -3056,6 +3140,70 @@ impl Lowerer {
     fn expect_float(&mut self, expr: &Expr, role: &str, span: Span) -> Result<f64, LowerError> {
         let val = self.lower_expr(expr, None)?;
         Self::extract_float(val, role, span)
+    }
+
+    /// Evaluates `expr` and expects either a numeric constant (`Int`/`Float`) or symbolic `AngleExpr`.
+    ///
+    /// @param expr Angle expression to evaluate.
+    /// @param role Contextual label.
+    /// @param span Source span.
+    /// @return Canonicalized `AngleExpr` or `Err(LowerError)`.
+    fn expect_angle(&mut self, expr: &Expr, role: &str, span: Span) -> Result<AngleExpr, LowerError> {
+        match self.lower_expr(expr, None)? {
+            CompileValue::Float(x) => Ok(AngleExpr::constant(x)),
+            CompileValue::Int(n) => Ok(AngleExpr::constant(n as f64)),
+            CompileValue::Param(a) => Ok(a),
+            _ => Err(LowerError::new(
+                format!("Expected Float, Int, or Param for {}", role),
+                span,
+            )),
+        }
+    }
+
+    /// Constructs a single-qubit rotation `Gate`, automatically folding constant `AngleExpr`s into unboxed numeric gates.
+    ///
+    /// @param kind Gate name (`"rx"`, `"ry"`, `"rz"`, or `"phase"`).
+    /// @param qubit Target `QubitId`.
+    /// @param angle Evaluated `AngleExpr`.
+    /// @return Numeric or parametric IR `Gate`.
+    fn make_rotation_gate(kind: &str, qubit: QubitId, angle: AngleExpr) -> Gate {
+        if let Some(val) = angle.as_constant() {
+            match kind {
+                "rx" => Gate::Rx(qubit, val),
+                "ry" => Gate::Ry(qubit, val),
+                "rz" => Gate::Rz(qubit, val),
+                _ => Gate::Phase(qubit, val),
+            }
+        } else {
+            match kind {
+                "rx" => Gate::RxParam(qubit, angle),
+                "ry" => Gate::RyParam(qubit, angle),
+                "rz" => Gate::RzParam(qubit, angle),
+                _ => Gate::PhaseParam(qubit, angle),
+            }
+        }
+    }
+
+    /// Constructs a `CPhase` or `CPhaseParam` gate, folding constant `AngleExpr`s into numeric `CPhase`.
+    ///
+    /// @param control Control `QubitId`.
+    /// @param target Target `QubitId`.
+    /// @param angle Evaluated `AngleExpr`.
+    /// @return Numeric `Gate::CPhase` or symbolic `Gate::CPhaseParam`.
+    fn make_cphase_gate(control: QubitId, target: QubitId, angle: AngleExpr) -> Gate {
+        if let Some(val) = angle.as_constant() {
+            Gate::CPhase {
+                control,
+                target,
+                angle: val,
+            }
+        } else {
+            Gate::CPhaseParam {
+                control,
+                target,
+                angle,
+            }
+        }
     }
 
     /// Evaluates `expr` and expects a `CompileValue::Bool`.

@@ -88,7 +88,11 @@ fn count_two_qubit_gates(circuit: &Circuit) -> usize {
         .filter(|g| {
             matches!(
                 g,
-                Gate::Cx { .. } | Gate::Cz { .. } | Gate::Swap(_, _) | Gate::CPhase { .. }
+                Gate::Cx { .. }
+                    | Gate::Cz { .. }
+                    | Gate::Swap(_, _)
+                    | Gate::CPhase { .. }
+                    | Gate::CPhaseParam { .. }
             )
         })
         .count()

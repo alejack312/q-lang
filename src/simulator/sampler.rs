@@ -332,6 +332,12 @@ pub fn run_simulation(
     shots: usize,
     seed: u64,
 ) -> Result<SimulationReport, String> {
+    if circuit.is_parametric() {
+        return Err(
+            "SimulationError: cannot simulate unbound parametric circuit; call Circuit::bind(...) or pass --bind \"v0,v1,...\" first"
+                .to_string(),
+        );
+    }
     let mut sampler = Sampler::from_seed(seed);
     let mut outcomes = Vec::with_capacity(circuit.get_readouts().len());
     let is_dynamic = circuit.is_dynamic();

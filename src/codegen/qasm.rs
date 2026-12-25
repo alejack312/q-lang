@@ -39,6 +39,18 @@ pub fn emit_openqasm3(circuit: &Circuit) -> String {
         out.push('\n');
     }
 
+    let param_names: Vec<String> = circuit
+        .get_params()
+        .iter()
+        .map(|p| sanitize_qasm_ident(p.get_name()))
+        .collect();
+    if !param_names.is_empty() {
+        for pname in &param_names {
+            out.push_str(&format!("input float[64] {};\n", pname));
+        }
+        out.push('\n');
+    }
+
     if circuit.get_num_qubits() > 0 {
         out.push_str(&format!("qubit[{}] q;\n", circuit.get_num_qubits()));
     }
@@ -67,7 +79,7 @@ pub fn emit_openqasm3(circuit: &Circuit) -> String {
     }
     out.push('\n');
 
-    emit_ops_qasm(circuit.get_ops(), 0, &mut out);
+    emit_ops_qasm(circuit.get_ops(), 0, &param_names, &mut out);
 
     if !circuit.get_readouts().is_empty() {
         out.push('\n');
@@ -104,14 +116,15 @@ pub fn emit_openqasm3(circuit: &Circuit) -> String {
 ///
 /// @param ops Slice of `Op` instructions.
 /// @param indent Leading space count for block indentation.
+/// @param param_names Sanitized OpenQASM parameter names indexed by `ParamId`.
 /// @param out Destination QASM string buffer.
-fn emit_ops_qasm(ops: &[Op], indent: usize, out: &mut String) {
+fn emit_ops_qasm(ops: &[Op], indent: usize, param_names: &[String], out: &mut String) {
     let pad = " ".repeat(indent);
     for op in ops {
         match op {
             Op::Gate(gate) => {
                 out.push_str(&pad);
-                out.push_str(&format_gate_qasm(gate));
+                out.push_str(&format_gate_qasm(gate, param_names));
                 out.push('\n');
             }
             Op::MeasureBit { qubit, target } => {
@@ -130,12 +143,12 @@ fn emit_ops_qasm(ops: &[Op], indent: usize, out: &mut String) {
                     pad,
                     format_classical_expr(condition)
                 ));
-                emit_ops_qasm(then_ops, indent + 4, out);
+                emit_ops_qasm(then_ops, indent + 4, param_names, out);
                 if else_ops.is_empty() {
                     out.push_str(&format!("{}}}\n", pad));
                 } else {
                     out.push_str(&format!("{}}} else {{\n", pad));
-                    emit_ops_qasm(else_ops, indent + 4, out);
+                    emit_ops_qasm(else_ops, indent + 4, param_names, out);
                     out.push_str(&format!("{}}}\n", pad));
                 }
             }
@@ -153,7 +166,7 @@ fn emit_ops_qasm(ops: &[Op], indent: usize, out: &mut String) {
                     pad,
                     format_classical_expr(condition)
                 ));
-                emit_ops_qasm(body, indent + 4, out);
+                emit_ops_qasm(body, indent + 4, param_names, out);
                 out.push_str(&format!("{}}}\n", pad));
             }
         }
@@ -237,8 +250,9 @@ fn collect_custom_block_signatures_into(ops: &[Op], signatures: &mut BTreeSet<(S
 /// Formats a single IR `Gate` into one OpenQASM 3.0 statement line.
 ///
 /// @param gate IR gate instruction.
+/// @param param_names Sanitized OpenQASM parameter names indexed by `ParamId`.
 /// @return OpenQASM 3.0 statement string.
-fn format_gate_qasm(gate: &Gate) -> String {
+fn format_gate_qasm(gate: &Gate, param_names: &[String]) -> String {
     match gate {
         Gate::H(q) => format!("h {};", q),
         Gate::X(q) => format!("x {};", q),
@@ -259,6 +273,15 @@ fn format_gate_qasm(gate: &Gate) -> String {
             target,
             angle,
         } => format!("cp({:.10}) {}, {};", angle, control, target),
+        Gate::RxParam(q, expr) => format!("rx({}) {};", expr.format_qasm(param_names), q),
+        Gate::RyParam(q, expr) => format!("ry({}) {};", expr.format_qasm(param_names), q),
+        Gate::RzParam(q, expr) => format!("rz({}) {};", expr.format_qasm(param_names), q),
+        Gate::PhaseParam(q, expr) => format!("p({}) {};", expr.format_qasm(param_names), q),
+        Gate::CPhaseParam {
+            control,
+            target,
+            angle,
+        } => format!("cp({}) {}, {};", angle.format_qasm(param_names), control, target),
         Gate::Swap(a, b) => format!("swap {}, {};", a, b),
         Gate::Ccx {
             control_a,

@@ -9,9 +9,10 @@
 //!    and Clifford folding ($S \cdot S = Z$, $T \cdot T = S$).
 //!
 //! @author Ramiro Labs / q-lang contributors
-//! @depends ir::circuit, std::f64::consts::PI
+//! @depends ir::circuit, ir::param, std::f64::consts::PI
 
 use crate::ir::circuit::{Circuit, Gate, Op, QubitId};
+use crate::ir::param::AngleExpr;
 use std::f64::consts::PI;
 
 /// Tolerance below which a rotation angle is treated as zero identity.
@@ -113,7 +114,8 @@ pub fn optimize_circuit(circuit: &Circuit) -> OptimizationReport {
         optimized_ops,
         circuit.get_readouts().to_vec(),
         circuit.get_uncomputed_ancillas().to_vec(),
-    );
+    )
+    .with_params(circuit.get_params().to_vec());
     let gates_after = optimized.get_gates().len();
     let depth_after = optimized.compute_depth();
 
@@ -229,19 +231,76 @@ fn optimize_gate_block(gates: &[Gate]) -> (Vec<Gate>, usize) {
 fn remove_identity_rotations(gates: &[Gate], changed: &mut bool) -> Vec<Gate> {
     let mut out = Vec::with_capacity(gates.len());
     for gate in gates {
-        let is_identity = match gate {
-            Gate::Rx(_, theta) | Gate::Ry(_, theta) | Gate::Rz(_, theta) => {
-                is_zero_mod(*theta, 4.0 * PI)
+        match gate {
+            Gate::Rx(_, theta) | Gate::Ry(_, theta) | Gate::Rz(_, theta)
+                if is_zero_mod(*theta, 4.0 * PI) =>
+            {
+                *changed = true;
             }
-            Gate::Phase(_, theta) | Gate::CPhase { angle: theta, .. } => {
-                is_zero_mod(*theta, 2.0 * PI)
+            Gate::Phase(_, theta) | Gate::CPhase { angle: theta, .. }
+                if is_zero_mod(*theta, 2.0 * PI) =>
+            {
+                *changed = true;
             }
-            _ => false,
-        };
-        if is_identity {
-            *changed = true;
-        } else {
-            out.push(gate.clone());
+            Gate::RxParam(q, expr) => {
+                if let Some(theta) = expr.as_constant() {
+                    *changed = true;
+                    if !is_zero_mod(theta, 4.0 * PI) {
+                        out.push(Gate::Rx(*q, normalize_angle(theta, 4.0 * PI)));
+                    }
+                } else {
+                    out.push(gate.clone());
+                }
+            }
+            Gate::RyParam(q, expr) => {
+                if let Some(theta) = expr.as_constant() {
+                    *changed = true;
+                    if !is_zero_mod(theta, 4.0 * PI) {
+                        out.push(Gate::Ry(*q, normalize_angle(theta, 4.0 * PI)));
+                    }
+                } else {
+                    out.push(gate.clone());
+                }
+            }
+            Gate::RzParam(q, expr) => {
+                if let Some(theta) = expr.as_constant() {
+                    *changed = true;
+                    if !is_zero_mod(theta, 4.0 * PI) {
+                        out.push(Gate::Rz(*q, normalize_angle(theta, 4.0 * PI)));
+                    }
+                } else {
+                    out.push(gate.clone());
+                }
+            }
+            Gate::PhaseParam(q, expr) => {
+                if let Some(theta) = expr.as_constant() {
+                    *changed = true;
+                    if !is_zero_mod(theta, 2.0 * PI) {
+                        out.push(Gate::Phase(*q, normalize_angle(theta, 2.0 * PI)));
+                    }
+                } else {
+                    out.push(gate.clone());
+                }
+            }
+            Gate::CPhaseParam {
+                control,
+                target,
+                angle,
+            } => {
+                if let Some(theta) = angle.as_constant() {
+                    *changed = true;
+                    if !is_zero_mod(theta, 2.0 * PI) {
+                        out.push(Gate::CPhase {
+                            control: *control,
+                            target: *target,
+                            angle: normalize_angle(theta, 2.0 * PI),
+                        });
+                    }
+                } else {
+                    out.push(gate.clone());
+                }
+            }
+            _ => out.push(gate.clone()),
         }
     }
     out
@@ -351,7 +410,7 @@ fn combine_gate_pair(first: &Gate, second: &Gate) -> PairCombination {
         (Gate::S(a), Gate::S(b)) if a == b => PairCombination::Merge(Gate::Z(*a)),
         (Gate::T(a), Gate::T(b)) if a == b => PairCombination::Merge(Gate::S(*a)),
 
-        // Rotation merging
+        // Rotation merging (numeric + symbolic)
         (Gate::Rx(a, t1), Gate::Rx(b, t2)) if a == b => {
             let sum = normalize_angle(t1 + t2, 4.0 * PI);
             if sum.abs() < ANGLE_EPSILON {
@@ -360,6 +419,24 @@ fn combine_gate_pair(first: &Gate, second: &Gate) -> PairCombination {
                 PairCombination::Merge(Gate::Rx(*a, sum))
             }
         }
+        (Gate::RxParam(a, e1), Gate::RxParam(b, e2)) if a == b => {
+            combine_symbolic_angle(e1, e2, 4.0 * PI, |t| Gate::Rx(*a, t), |e| Gate::RxParam(*a, e))
+        }
+        (Gate::Rx(a, t1), Gate::RxParam(b, e2)) if a == b => combine_symbolic_angle(
+            &AngleExpr::constant(*t1),
+            e2,
+            4.0 * PI,
+            |t| Gate::Rx(*a, t),
+            |e| Gate::RxParam(*a, e),
+        ),
+        (Gate::RxParam(a, e1), Gate::Rx(b, t2)) if a == b => combine_symbolic_angle(
+            e1,
+            &AngleExpr::constant(*t2),
+            4.0 * PI,
+            |t| Gate::Rx(*a, t),
+            |e| Gate::RxParam(*a, e),
+        ),
+
         (Gate::Ry(a, t1), Gate::Ry(b, t2)) if a == b => {
             let sum = normalize_angle(t1 + t2, 4.0 * PI);
             if sum.abs() < ANGLE_EPSILON {
@@ -368,6 +445,24 @@ fn combine_gate_pair(first: &Gate, second: &Gate) -> PairCombination {
                 PairCombination::Merge(Gate::Ry(*a, sum))
             }
         }
+        (Gate::RyParam(a, e1), Gate::RyParam(b, e2)) if a == b => {
+            combine_symbolic_angle(e1, e2, 4.0 * PI, |t| Gate::Ry(*a, t), |e| Gate::RyParam(*a, e))
+        }
+        (Gate::Ry(a, t1), Gate::RyParam(b, e2)) if a == b => combine_symbolic_angle(
+            &AngleExpr::constant(*t1),
+            e2,
+            4.0 * PI,
+            |t| Gate::Ry(*a, t),
+            |e| Gate::RyParam(*a, e),
+        ),
+        (Gate::RyParam(a, e1), Gate::Ry(b, t2)) if a == b => combine_symbolic_angle(
+            e1,
+            &AngleExpr::constant(*t2),
+            4.0 * PI,
+            |t| Gate::Ry(*a, t),
+            |e| Gate::RyParam(*a, e),
+        ),
+
         (Gate::Rz(a, t1), Gate::Rz(b, t2)) if a == b => {
             let sum = normalize_angle(t1 + t2, 4.0 * PI);
             if sum.abs() < ANGLE_EPSILON {
@@ -376,6 +471,24 @@ fn combine_gate_pair(first: &Gate, second: &Gate) -> PairCombination {
                 PairCombination::Merge(Gate::Rz(*a, sum))
             }
         }
+        (Gate::RzParam(a, e1), Gate::RzParam(b, e2)) if a == b => {
+            combine_symbolic_angle(e1, e2, 4.0 * PI, |t| Gate::Rz(*a, t), |e| Gate::RzParam(*a, e))
+        }
+        (Gate::Rz(a, t1), Gate::RzParam(b, e2)) if a == b => combine_symbolic_angle(
+            &AngleExpr::constant(*t1),
+            e2,
+            4.0 * PI,
+            |t| Gate::Rz(*a, t),
+            |e| Gate::RzParam(*a, e),
+        ),
+        (Gate::RzParam(a, e1), Gate::Rz(b, t2)) if a == b => combine_symbolic_angle(
+            e1,
+            &AngleExpr::constant(*t2),
+            4.0 * PI,
+            |t| Gate::Rz(*a, t),
+            |e| Gate::RzParam(*a, e),
+        ),
+
         (Gate::Phase(a, t1), Gate::Phase(b, t2)) if a == b => {
             let sum = normalize_angle(t1 + t2, 2.0 * PI);
             if sum.abs() < ANGLE_EPSILON {
@@ -384,6 +497,27 @@ fn combine_gate_pair(first: &Gate, second: &Gate) -> PairCombination {
                 PairCombination::Merge(Gate::Phase(*a, sum))
             }
         }
+        (Gate::PhaseParam(a, e1), Gate::PhaseParam(b, e2)) if a == b => combine_symbolic_angle(
+            e1,
+            e2,
+            2.0 * PI,
+            |t| Gate::Phase(*a, t),
+            |e| Gate::PhaseParam(*a, e),
+        ),
+        (Gate::Phase(a, t1), Gate::PhaseParam(b, e2)) if a == b => combine_symbolic_angle(
+            &AngleExpr::constant(*t1),
+            e2,
+            2.0 * PI,
+            |t| Gate::Phase(*a, t),
+            |e| Gate::PhaseParam(*a, e),
+        ),
+        (Gate::PhaseParam(a, e1), Gate::Phase(b, t2)) if a == b => combine_symbolic_angle(
+            e1,
+            &AngleExpr::constant(*t2),
+            2.0 * PI,
+            |t| Gate::Phase(*a, t),
+            |e| Gate::PhaseParam(*a, e),
+        ),
 
         // Multi-qubit self-inverses
         (
@@ -437,6 +571,84 @@ fn combine_gate_pair(first: &Gate, second: &Gate) -> PairCombination {
                 })
             }
         }
+        (
+            Gate::CPhaseParam {
+                control: c1,
+                target: t1,
+                angle: e1,
+            },
+            Gate::CPhaseParam {
+                control: c2,
+                target: t2,
+                angle: e2,
+            },
+        ) if (c1 == c2 && t1 == t2) || (c1 == t2 && t1 == c2) => combine_symbolic_angle(
+            e1,
+            e2,
+            2.0 * PI,
+            |a| Gate::CPhase {
+                control: *c1,
+                target: *t1,
+                angle: a,
+            },
+            |e| Gate::CPhaseParam {
+                control: *c1,
+                target: *t1,
+                angle: e,
+            },
+        ),
+        (
+            Gate::CPhase {
+                control: c1,
+                target: t1,
+                angle: a1,
+            },
+            Gate::CPhaseParam {
+                control: c2,
+                target: t2,
+                angle: e2,
+            },
+        ) if (c1 == c2 && t1 == t2) || (c1 == t2 && t1 == c2) => combine_symbolic_angle(
+            &AngleExpr::constant(*a1),
+            e2,
+            2.0 * PI,
+            |a| Gate::CPhase {
+                control: *c1,
+                target: *t1,
+                angle: a,
+            },
+            |e| Gate::CPhaseParam {
+                control: *c1,
+                target: *t1,
+                angle: e,
+            },
+        ),
+        (
+            Gate::CPhaseParam {
+                control: c1,
+                target: t1,
+                angle: e1,
+            },
+            Gate::CPhase {
+                control: c2,
+                target: t2,
+                angle: a2,
+            },
+        ) if (c1 == c2 && t1 == t2) || (c1 == t2 && t1 == c2) => combine_symbolic_angle(
+            e1,
+            &AngleExpr::constant(*a2),
+            2.0 * PI,
+            |a| Gate::CPhase {
+                control: *c1,
+                target: *t1,
+                angle: a,
+            },
+            |e| Gate::CPhaseParam {
+                control: *c1,
+                target: *t1,
+                angle: e,
+            },
+        ),
 
         (
             Gate::Ccx {
@@ -454,6 +666,35 @@ fn combine_gate_pair(first: &Gate, second: &Gate) -> PairCombination {
         }
 
         _ => PairCombination::None,
+    }
+}
+
+/// Merges two symbolic `AngleExpr`s, canceling when constant zero modulo `period`
+/// and folding back to an unboxed numeric gate when constant non-zero.
+///
+/// @param lhs First symbolic angle expression.
+/// @param rhs Second symbolic angle expression.
+/// @param period Equivalence period ($2\pi$ or $4\pi$).
+/// @param make_numeric Constructor for unboxed numeric gate.
+/// @param make_param Constructor for symbolic parametric gate.
+/// @return `PairCombination::Cancel` or `PairCombination::Merge`.
+fn combine_symbolic_angle(
+    lhs: &AngleExpr,
+    rhs: &AngleExpr,
+    period: f64,
+    make_numeric: impl Fn(f64) -> Gate,
+    make_param: impl Fn(AngleExpr) -> Gate,
+) -> PairCombination {
+    let sum = lhs.add(rhs);
+    if let Some(val) = sum.as_constant() {
+        let reduced = normalize_angle(val, period);
+        if reduced.abs() < ANGLE_EPSILON {
+            PairCombination::Cancel
+        } else {
+            PairCombination::Merge(make_numeric(reduced))
+        }
+    } else {
+        PairCombination::Merge(make_param(sum))
     }
 }
 

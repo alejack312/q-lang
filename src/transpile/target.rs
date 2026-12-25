@@ -95,22 +95,31 @@ impl NativeBasis {
                     | Gate::Rx(_, _)
                     | Gate::Ry(_, _)
                     | Gate::Rz(_, _)
+                    | Gate::RxParam(_, _)
+                    | Gate::RyParam(_, _)
+                    | Gate::RzParam(_, _)
                     | Gate::Cx { .. }
                     | Gate::Cz { .. }
             ),
             Self::IbmHeron => match gate {
-                Gate::Rz(_, _) | Gate::X(_) | Gate::Cz { .. } => true,
+                Gate::Rz(_, _) | Gate::RzParam(_, _) | Gate::X(_) | Gate::Cz { .. } => true,
                 Gate::Rx(_, theta) => (theta - FRAC_PI_2).abs() <= NATIVE_ANGLE_TOLERANCE,
                 _ => false,
             },
             Self::IbmEagle => match gate {
-                Gate::Rz(_, _) | Gate::X(_) | Gate::Cx { .. } => true,
+                Gate::Rz(_, _) | Gate::RzParam(_, _) | Gate::X(_) | Gate::Cx { .. } => true,
                 Gate::Rx(_, theta) => (theta - FRAC_PI_2).abs() <= NATIVE_ANGLE_TOLERANCE,
                 _ => false,
             },
             Self::IonQ => matches!(
                 gate,
-                Gate::Rx(_, _) | Gate::Ry(_, _) | Gate::Rz(_, _) | Gate::Cx { .. }
+                Gate::Rx(_, _)
+                    | Gate::Ry(_, _)
+                    | Gate::Rz(_, _)
+                    | Gate::RxParam(_, _)
+                    | Gate::RyParam(_, _)
+                    | Gate::RzParam(_, _)
+                    | Gate::Cx { .. }
             ),
         }
     }
