@@ -1,10 +1,11 @@
-//! Contiguous statevector, density-matrix, and CHP stabilizer simulators, seeded sampler, and verifier.
+//! Contiguous statevector, density-matrix, CHP stabilizer, and MPS tensor-network simulators, seeded sampler, and verifier.
 //!
 //! @author Ramiro Labs / q-lang contributors
-//! @depends simulator::complex, simulator::density, simulator::sampler, simulator::stabilizer, simulator::statevector
+//! @depends simulator::complex, simulator::density, simulator::mps, simulator::sampler, simulator::stabilizer, simulator::statevector
 
 pub mod complex;
 pub mod density;
+pub mod mps;
 pub mod sampler;
 pub mod stabilizer;
 pub mod statevector;

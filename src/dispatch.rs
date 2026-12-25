@@ -42,6 +42,9 @@ use crate::qit::matrix::Matrix;
 use crate::qit::state::DensityMatrix;
 use crate::simulator::complex::Complex;
 use crate::desugar::pebble::{PebbleDag, UncomputeStrategy};
+use crate::simulator::mps::{
+    run_mps_simulation, DEFAULT_MPS_MAX_BOND, DEFAULT_MPS_SVD_CUTOFF,
+};
 use crate::simulator::sampler::{run_simulation, SimulationReport, DEFAULT_SEED};
 use crate::simulator::stabilizer::run_stabilizer_simulation;
 use crate::simulator::statevector::{
@@ -77,6 +80,7 @@ pub fn dispatch_command(args: &[String]) -> Result<String, String> {
         "verify" => handle_verify(&args[1..]),
         "verify-symbolic" => handle_verify_symbolic(&args[1..]),
         "stabilizer" => handle_stabilizer(&args[1..]),
+        "mps" => handle_mps(&args[1..]),
         "qit" => handle_qit(&args[1..]),
         "mbqc" => handle_mbqc(&args[1..]),
         "alg" => handle_alg(&args[1..]),
@@ -208,13 +212,13 @@ fn handle_check(args: &[String]) -> Result<String, String> {
     Ok("OK: syntax, static types, and quantum no-cloning checks passed.".to_string())
 }
 
-/// Handles `eval --code "<ql>" [--name N] [--bind "v0,v1,..."] [--shots N] [--seed S] [--backend statevector|stabilizer] [--uncompute-strategy space|gate|balanced:<K>] [--json]`.
+/// Handles `eval --code "<ql>" [--name N] [--bind "v0,v1,..."] [--shots N] [--seed S] [--backend statevector|stabilizer|mps] [--max-bond 32] [--cutoff 1e-12] [--uncompute-strategy space|gate|balanced:<K>] [--json]`.
 ///
 /// @param args Arguments following `eval`.
 /// @return JSON or formatted human simulation summary.
 fn handle_eval(args: &[String]) -> Result<String, String> {
     let source = get_flag_value(args, "--code").ok_or_else(|| {
-        "Usage: qlang eval --code \"<source>\" [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--backend statevector|stabilizer] [--uncompute-strategy space|gate|balanced:<K>] [--json]"
+        "Usage: qlang eval --code \"<source>\" [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--backend statevector|stabilizer|mps] [--max-bond 32] [--cutoff 1e-12] [--uncompute-strategy space|gate|balanced:<K>] [--json]"
             .to_string()
     })?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
@@ -238,10 +242,24 @@ fn handle_eval(args: &[String]) -> Result<String, String> {
                 let report = run_stabilizer_simulation(&circuit, shots, seed)?;
                 return Ok(report.to_json());
             }
+            "mps" | "tensor-network" | "tensor_network" => {
+                let max_bond = get_flag_usize(args, "--max-bond")?.unwrap_or(DEFAULT_MPS_MAX_BOND);
+                let cutoff = get_flag_f64(args, "--cutoff")?.unwrap_or(DEFAULT_MPS_SVD_CUTOFF);
+                let compiled = compile_source_with_options(&name, &source, &options)
+                    .map_err(|e| e.to_string())?;
+                let circuit = if let Some(raw) = &bind_raw {
+                    let values = parse_csv_f64(raw)?;
+                    compiled.get_optimized_circuit().bind(&values)?
+                } else {
+                    compiled.get_optimized_circuit().clone()
+                };
+                let report = run_mps_simulation(&circuit, max_bond, cutoff, shots, seed)?;
+                return Ok(report.to_json());
+            }
             "statevector" | "default" => {}
             other => {
                 return Err(format!(
-                    "Unknown --backend '{}', expected statevector or stabilizer",
+                    "Unknown --backend '{}', expected statevector, stabilizer, or mps",
                     other
                 ));
             }
@@ -295,6 +313,38 @@ fn handle_stabilizer(args: &[String]) -> Result<String, String> {
         compiled.get_optimized_circuit().clone()
     };
     let report = run_stabilizer_simulation(&circuit, shots, seed)?;
+    Ok(report.to_json())
+}
+
+/// Handles `mps --code "<ql>" [--name N] [--max-bond 32] [--cutoff 1e-12] [--bind "v0,v1,..."] [--shots N] [--seed S] [--uncompute-strategy ...]` using the MPS tensor-network simulator.
+///
+/// Simulates 50–100+ qubit non-Clifford static and dynamic circuits with tracked SVD truncation
+/// fidelity lower bounds, exact $\langle Z_i \rangle$ expectations, and bipartite entanglement entropy.
+///
+/// @param args Arguments following `mps`.
+/// @return Compact JSON simulation report or `Err(String)`.
+fn handle_mps(args: &[String]) -> Result<String, String> {
+    let source = get_flag_value(args, "--code").ok_or_else(|| {
+        "Usage: qlang mps <file.ql | --code \"<source>\"> [--max-bond 32] [--cutoff 1e-12] [--bind \"v0,...\"] [--shots N] [--seed S]"
+            .to_string()
+    })?;
+    let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
+    let max_bond = get_flag_usize(args, "--max-bond")?.unwrap_or(DEFAULT_MPS_MAX_BOND);
+    let cutoff = get_flag_f64(args, "--cutoff")?.unwrap_or(DEFAULT_MPS_SVD_CUTOFF);
+    let shots = get_flag_usize(args, "--shots")?.unwrap_or(DEFAULT_SHOTS);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+    let options = parse_compile_options(args)?;
+    let bind_raw = get_flag_value(args, "--bind");
+
+    let compiled =
+        compile_source_with_options(&name, &source, &options).map_err(|e| e.to_string())?;
+    let circuit = if let Some(raw) = &bind_raw {
+        let values = parse_csv_f64(raw)?;
+        compiled.get_optimized_circuit().bind(&values)?
+    } else {
+        compiled.get_optimized_circuit().clone()
+    };
+    let report = run_mps_simulation(&circuit, max_bond, cutoff, shots, seed)?;
     Ok(report.to_json())
 }
 
