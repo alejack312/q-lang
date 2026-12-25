@@ -930,6 +930,66 @@ export function runStabilizer(
   return invokeQlangJson<StabilizerReport>(args, options?.binaryPath);
 }
 
+/** Readout summary returned by `runMps`. */
+export interface MpsReadoutSummary {
+  readonly name: string;
+  readonly numQubits: number;
+  readonly mostLikelyBitstring: string;
+  readonly mostLikelyProbability: number;
+  readonly counts: Readonly<Record<string, number>>;
+}
+
+/** Options controlling Matrix Product State (MPS) tensor-network simulation. */
+export interface MpsOptions extends RunOptions {
+  readonly maxBond?: number;
+  readonly cutoff?: number;
+  readonly bind?: readonly number[];
+}
+
+/** Tensor-network simulation report returned by `runMps` (50-100+ non-Clifford qubits). */
+export interface MpsReport {
+  readonly backend: "mps_tensor_network";
+  readonly numQubits: number;
+  readonly maxBondConfig: number;
+  readonly maxBondReached: number;
+  readonly truncationCount: number;
+  readonly fidelityLowerBound: number;
+  readonly maxEntanglementEntropy: number;
+  readonly zExpectations: readonly number[];
+  readonly gateCount: number;
+  readonly depth: number;
+  readonly shots: number;
+  readonly seed: number;
+  readonly isDynamic: boolean;
+  readonly readouts: readonly MpsReadoutSummary[];
+  readonly warnings: readonly string[];
+}
+
+/**
+ * Executes a non-Clifford (or dynamic) `.ql` circuit using the mixed-canonical Matrix Product State
+ * (MPS) tensor-network simulator, scaling to 50-100+ low-entanglement qubits with a tracked SVD
+ * fidelity lower bound and exact bipartite von Neumann entanglement entropy.
+ *
+ * @param source Valid `.ql` source text.
+ * @param options Optional `maxBond`, `cutoff`, `bind`, `shots`, `seed`, and CLI binary path.
+ * @return Parsed `MpsReport`.
+ */
+export function runMps(source: string, options?: MpsOptions): MpsReport {
+  const shots = options?.shots ?? DEFAULT_SHOTS;
+  const seed = options?.seed ?? DEFAULT_SEED;
+  const args = ["mps", "--code", source, "--shots", String(shots), "--seed", String(seed)];
+  if (options?.maxBond !== undefined) {
+    args.push("--max-bond", String(options.maxBond));
+  }
+  if (options?.cutoff !== undefined) {
+    args.push("--cutoff", String(options.cutoff));
+  }
+  if (options?.bind && options.bind.length > 0) {
+    args.push("--bind", options.bind.map((v) => String(v)).join(","));
+  }
+  return invokeQlangJson<MpsReport>(args, options?.binaryPath);
+}
+
 /**
  * Symbolically verifies optimizer equivalence using CHP stabilizer RREF (Clifford circuits) or
  * PyZX-style ZX-calculus miter reduction (non-Clifford circuits at 50–200+ qubits).

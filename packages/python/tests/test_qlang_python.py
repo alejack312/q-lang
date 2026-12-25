@@ -649,5 +649,24 @@ class TestCloudQpuProviders(unittest.TestCase):
         self.assertIn("503", str(ctx503.exception))
 
 
+    def test_17_mps_64_qubit_non_clifford_native_cdylib(self) -> None:
+        """Executes a 64-qubit non-Clifford circuit via Milestone 8 MPS over native q_lang.dll."""
+        src64 = "\n".join(
+            [
+                "let q: QRegister = QRegister(64);",
+                "for (let i = 0; i < 64; i++) { q[i].ry(0.7); q[i].t(); }",
+                "for (let i = 0; i < 63; i++) { q[i].cx(q[i + 1]); }",
+                "let out: Measurement = q.measureAll();",
+            ]
+        )
+        rep = qlang.mps(src64, max_bond=16, shots=32, seed=42)
+        self.assertEqual(rep["backend"], "mps_tensor_network")
+        self.assertEqual(rep["numQubits"], 64)
+        self.assertGreater(rep["fidelityLowerBound"], 0.999999)
+        self.assertEqual(len(rep["zExpectations"]), 64)
+        self.assertAlmostEqual(rep["zExpectations"][0], math.cos(0.7), places=6)
+        self.assertGreater(rep["maxEntanglementEntropy"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

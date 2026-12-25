@@ -42,6 +42,7 @@ import {
   quantumSpace,
   runAdiabaticGrover,
   runBb84,
+  runMps,
   runPhaseInference,
   runShorFactor,
   runStabilizer,
@@ -880,4 +881,22 @@ test("Milestone 9 Cloud QPU adapters (IBM Runtime, Amazon Braket, IonQ REST) run
       }),
     /HTTP 401/,
   );
+});
+
+test("Milestone 8 (MPS 64-qubit non-Clifford tensor-network simulator) runs directly in WASM", () => {
+  const src64 = [
+    "let q: QRegister = QRegister(64);",
+    "for (let i = 0; i < 64; i++) { q[i].ry(0.7); q[i].t(); }",
+    "for (let i = 0; i < 63; i++) { q[i].cx(q[i + 1]); }",
+    "let out: Measurement = q.measureAll();",
+  ].join("\n");
+  const mps = runMps(src64, { maxBond: 16, shots: 32, seed: 42 });
+  assert.equal(mps.backend, "mps_tensor_network");
+  assert.equal(mps.numQubits, 64);
+  assert.ok(mps.fidelityLowerBound > 0.999999);
+  assert.equal(mps.zExpectations.length, 64);
+  // <Z_0> = cos(0.7) for initial Ry(0.7) on qubit 0 before CX chain
+  assert.ok(Math.abs(mps.zExpectations[0] - Math.cos(0.7)) < 1e-6);
+  assert.ok(mps.maxEntanglementEntropy > 0.0);
+  assert.equal(mps.readouts.length, 1);
 });

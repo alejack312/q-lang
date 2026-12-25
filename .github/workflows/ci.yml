@@ -36,12 +36,17 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Run Rust test suite (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test
 
-      - name: Build native release CLI
+      - name: Build native release CLI and cdylib
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo build --release
@@ -59,3 +64,6 @@ jobs:
 
       - name: Run TypeScript SDK & WebAssembly test suite
         run: node --test packages/sdk/tests/sdk.test.ts
+
+      - name: Run Python native C-ABI, Jupyter & Cloud QPU test suite
+        run: python -m unittest discover -s packages/python/tests -v
