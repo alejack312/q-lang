@@ -92,15 +92,14 @@
 
 > For a deep, candid engineering and industry critique of high-level quantum languages—including the Abstraction Cliff ($O(2^n)$/$O(4^n)$ synthesis traps), NISQ hardware reality, the simulation/verification wall, prior art (Q#, Silq, Guppy, Classiq), and `q-lang`'s strategic wedge—see [PITFALLS_AND_LIMITATIONS.md](PITFALLS_AND_LIMITATIONS.md).
 
-1. **Simulator Qubit Safety Cap (22 Qubits):**
-   - *Cause:* Exact statevector simulation requires $16 \cdot 2^n$ bytes of RAM ($22$ qubits $\approx 64\text{ MiB}$; $26$ qubits $\approx 1\text{ GiB}$). Circuits exceeding 22 qubits return a descriptive `SimulationError` rather than triggering an out-of-memory crash.
+1. **Simulator Qubit Safety Cap (22 Qubits for Exact Statevector / 10 Qubits for DensityMatrix):**
+   - *Cause:* Exact statevector simulation requires $16 \cdot 2^n$ bytes of RAM ($22$ qubits $\approx 64\text{ MiB}$; $26$ qubits $\approx 1\text{ GiB}$), and exact density-matrix simulation requires $16 \cdot 4^n$ bytes. Circuits exceeding the safety cap return a descriptive `SimulationError` rather than triggering an out-of-memory crash.
    - *Reproduction:* Run `qlang eval --code "let r: QRegister = QRegister(23); let m = r.measureAll();"`. The CLI exits with status 1 and reports the 22-qubit safety cap.
-2. **Opaque Gate Declarations for Synthesized Walk Unitaries in OpenQASM 3.0:**
-   - *Cause:* While Grover's Search, QFT, QPE, and custom circuits emit 100% pure elementary OpenQASM 3.0 gates (`h`, `x`, `cz`, `cp`, `ccx`, `swap`), arbitrary-graph quantum walk steps (`StatePrep` and dense `UnitaryMatrix`) currently emit declared custom OpenQASM 3.0 `gate` signatures with qubit counts rather than KAK/Quantum-Shannon elementary gate decompositions.
-   - *Reproduction:* Run `qlang qasm examples/quantum_walk.ql` and observe `gate dtqw_coin_step_0 a0, a1, a2, a3 { }` declarations alongside the full circuit.
-3. **Static-Only Control Flow:**
-   - *Cause:* `for` loops and `if` branches are evaluated at compile time (classical constant folding). Dynamic mid-circuit measurement branching (`if (measure(q) == 1)`) is not yet supported in v0.1.0 and fails static type checking because `Measurement` is not `Bool`.
-   - *Reproduction:* Run `qlang check --code "let q: Qubit = Qubit(); if (measure(q)) { }"`. Fails cleanly with `TypeMismatch: If condition must be Bool, found Measurement`.
+2. **Dynamic Mid-Circuit Feedback & Static Transpilation Boundary (Milestone 1 Solved Runtime Control Flow; Dynamic Routing Planned in Milestone 5):**
+   - *Status:* Dynamic mid-circuit measurement feedback (`Bit`, `measureBit()`, `reset()`, runtime `if`/`else`, bounded `while`) is **fully supported** for simulation (projective trajectories + exact quantum instruments), verification, and OpenQASM 3.0 export (`examples/dynamic_teleportation.ql`). However, `qlang transpile` currently targets unitary circuits only and explicitly rejects dynamic control-flow circuits rather than silently flattening them.
+   - *Reproduction:* Run `qlang transpile examples/dynamic_teleportation.ql --target linear`. Fails cleanly explaining that static transpilation does not flatten dynamic control-flow ops.
+3. **Raw Logical QASM vs. Hardware-Transpiled QASM (Milestone 3 Solved Opaque Stubs):**
+   - *Status:* Logical `qlang qasm` keeps compact `gate` placeholders for dense irregular walk blocks (`StatePrep` / `UnitaryMatrix`), whereas `qlang transpile --qasm` runs exact ZYZ / 3-CNOT KAK / Möttönen / Gray-code Givens synthesis + bidirectional SABRE routing + native basis translation (`IBM Heron`, `IBM Eagle`, `IonQ`, `Elementary`) to emit **100% pure, zero-stub OpenQASM 3.0**, while `qlang resources` exposes honest CNOT/T-count/depth and Abstraction Cliff warnings.
 4. **Non-Power-of-Two Graph Vertex Padding in Discrete Walks:**
    - *Cause:* When a graph has $N$ vertices or max degree $d_{\max}$ not equal to a power of two (e.g., $K_4$ has $d_{\max} = 3$, padded to 2 coin qubits = 4 slots), invalid coin slots receive identity $+1$ in $C_M$ and $S$ and amplitude $0$ in the initial arc state, keeping probabilities exact while slightly increasing qubit count to $\lceil \log_2 N \rceil + \lceil \log_2 d_{\max} \rceil$.
 

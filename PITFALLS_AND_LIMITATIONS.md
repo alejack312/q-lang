@@ -68,13 +68,15 @@ As `q-lang` expands to support dynamic circuits, automatic uncomputation, and ha
 
 ---
 
-## 3. Honest Audit of `q-lang`'s Own Gaps
+## 3. Honest Audit of `q-lang`'s Own Gaps (Status Tracker)
 
-Before Milestones 1–3 (and beyond), `q-lang` itself has specific gaps to stay transparent about:
-
-1. **Gate-Cost Visibility:** High-level calls like `graph.quantumWalk(...)` should report exact compiled resource costs (CNOT count, T-count, two-qubit depth, and explicit $O(2^n)$ / $O(4^n)$ dense-synthesis warnings) so users never mistake an opaque matrix exponential for a free hardware primitive.
-2. **Opaque OpenQASM Stubs:** Arbitrary-graph walk steps (`StatePrep` / `UnitaryMatrix`) emit custom `gate` stubs in `src/codegen/qasm.rs` until Milestone 3 replaces them with elementary basis decompositions.
-3. **Parametric Circuits for Hybrid Loops:** Variational workflows (VQE, QAOA, IQP-MMD training) execute the same circuit topology thousands of times with different angles $\vec{\theta}$. Production hybrid workflows need **symbolic / parametric circuit compilation** (compile and route once, bind angles at runtime) rather than recompiling from source on every optimizer step.
+1. **[Resolved in Milestone 3] Gate-Cost Visibility:** `qlang resources` / `estimateSourceResources` now computes exact 1q/2q/T/Toffoli counts, two-qubit depth, SWAP overhead, estimated NISQ success probability, and fires explicit **Abstraction Cliff** warnings whenever a dense `UnitaryMatrix` or deep circuit hides $O(4^n)$ cost.
+2. **[Resolved in Milestone 3] Opaque OpenQASM Stubs:** `qlang transpile --qasm` / `transpileSource` now runs exact ZYZ, 3-CNOT KAK, Möttönen `StatePrep`, and Gray-code Givens `UnitaryMatrix` synthesis plus bidirectional SABRE routing to emit **zero-stub hardware-native OpenQASM 3.0**.
+3. **[Resolved in Milestones 1 & 2] Static-Only Control Flow & Unmanaged Ancillas:** Milestone 1 added runtime `Bit`, `measureBit`, `reset`, branch-balanced runtime `if`/`else`, bounded `while`, trajectory & exact quantum-instrument simulation, and dynamic OpenQASM 3.0; Milestone 2 added Silq-style `qfree`/`mfree`/`const` checking and LIFO automatic ancilla uncomputation.
+4. **[In Progress — Milestone 4] Parametric Circuits for Hybrid Loops:** Variational workflows (VQE, QAOA, IQP-MMD training) need symbolic `AngleExpr` compilation (compile and route once, bind $\vec{\theta}$ at runtime, and emit parameter-shift pairs without recompiling).
+5. **[In Progress — Milestone 5] Dynamic Circuit Hardware Routing:** Static SABRE currently rejects dynamic circuits cleanly; CFG-aware routing with token-swapping layout reconciliation at `IfBit` joins and `WhileBit` back-edges plus noise-weighted coupling edges is next.
+6. **[In Progress — Milestone 6] Bennett Pebble-Game Depth Optimization & Ancilla Recycling:** Adding configurable space–time pebbling (`SpaceOptimal`, `GateOptimal`, `Balanced(K)`) and a physical ancilla recycling free-list pool to avoid redundant recomputation and monotonic qubit growth.
+7. **[In Progress — Milestone 7] Symbolic Verification & Clifford Scaling Past 22 Qubits:** Adding an Aaronson–Gottesman CHP stabilizer tableau simulator (1,000+ qubit Clifford circuits) and a ZX-calculus miter equivalence checker for 50–200+ qubit non-Clifford verification.
 
 ---
 
