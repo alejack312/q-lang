@@ -1,4 +1,4 @@
-name: Deploy Browser Playground (GitHub Pages)
+name: Deploy Documentation Site & Playground (GitHub Pages)
 
 on:
   push:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build wasm32 Playground Bundle
+    name: Build Docs Site & wasm32 Runtime
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -30,10 +30,10 @@ jobs:
       - name: Build q_lang.wasm (release)
         run: cargo build --lib --release --target wasm32-unknown-unknown
 
-      - name: Assemble static GitHub Pages site
+      - name: Assemble static GitHub Pages documentation site
         run: |
           mkdir -p _site/wasm
-          cp packages/sdk/demo/index.html _site/index.html
+          cp -r docs/* _site/
           cp target/wasm32-unknown-unknown/release/q_lang.wasm _site/wasm/q_lang.wasm
           touch _site/.nojekyll
 
