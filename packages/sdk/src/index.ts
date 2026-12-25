@@ -1060,3 +1060,19 @@ export {
   type QlangWasmExports,
   type WasmSource,
 } from "./wasm.ts";
+
+export {
+  buildBraketTaskPayload,
+  buildIbmRuntimePayload,
+  buildIonqJobPayload,
+  submitIonqJob,
+  type BraketTaskOptions,
+  type BraketTaskPayload,
+  type IbmRuntimeOptions,
+  type IbmRuntimePayload,
+  type IonqFetchLike,
+  type IonqFetchResponseLike,
+  type IonqJobOptions,
+  type IonqJobPayload,
+  type IonqSubmitOptions,
+} from "./providers.ts";
