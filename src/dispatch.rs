@@ -6,7 +6,7 @@
 //! execution in browsers (`wasm32-unknown-unknown`), Node.js, and the native CLI.
 //!
 //! @author Ramiro Labs / q-lang contributors
-//! @depends algorithms, codegen, crypto, desugar, ir, mbqc, metrology, optimize, qecc, qit, simulator
+//! @depends algorithms, codegen, crypto, desugar, ir, manybody, mbqc, metrology, optimize, qecc, qit, simulator
 
 use crate::algorithms::adiabatic::{run_adiabatic_grover, run_adiabatic_maxcut};
 use crate::algorithms::bernstein_vazirani::{synthesize_bernstein_vazirani, OracleMode};
@@ -26,6 +26,8 @@ use crate::iqp::init::InitScheme;
 use crate::ir::circuit::{Circuit, ReadoutKind};
 use crate::ir::graph::Graph;
 use crate::ir::param::ParamId;
+use crate::manybody::dmrg::{run_two_site_dmrg, Mpo};
+use crate::manybody::mps_theory::{analyze_spt_phase, TranslationInvariantMps};
 use crate::mbqc::blind::{run_ubqc_protocol1, run_vubqc_verification};
 use crate::mbqc::calculus::{OpenGraph, Pattern};
 use crate::mbqc::graph_state::{
@@ -88,6 +90,7 @@ pub fn dispatch_command(args: &[String]) -> Result<String, String> {
         "qecc" => handle_qecc(&args[1..]),
         "metrology" => handle_metrology(&args[1..]),
         "iqp" => handle_iqp(&args[1..]),
+        "manybody" => handle_manybody(&args[1..]),
         "transpile" => handle_transpile(&args[1..]),
         "resources" => handle_resources(&args[1..]),
         "param-shift" => handle_param_shift(&args[1..]),
@@ -2138,4 +2141,133 @@ fn handle_pebble(args: &[String]) -> Result<String, String> {
         overhead_ratio,
         actions_json.join(",")
     ))
+}
+
+/// Handles `manybody <inspect|parent|spt|dmrg> [flags]` for 1D MPS theory, parent Hamiltonians,
+/// SPT phase classification ($H^2(G, U(1))$), and two-site variational DMRG.
+///
+/// @param args Arguments following `manybody`.
+/// @return Valid JSON payload string or `Err(String)` on unknown subcommand/model or invalid flags.
+fn handle_manybody(args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err(
+            "Usage: qlang manybody <inspect|parent|spt|dmrg> [flags]".to_string(),
+        );
+    }
+    match args[0].as_str() {
+        "inspect" => handle_manybody_inspect(&args[1..]),
+        "parent" => handle_manybody_parent(&args[1..]),
+        "spt" => handle_manybody_spt(&args[1..]),
+        "dmrg" => handle_manybody_dmrg(&args[1..]),
+        other => Err(format!(
+            "Unknown manybody subcommand '{}'. Expected inspect, parent, spt, or dmrg.",
+            other
+        )),
+    }
+}
+
+/// Resolves a named built-in translation-invariant MPS (`aklt`, `ghz`, `cluster`, `product`).
+///
+/// @param model Model identifier string.
+/// @return `Ok(TranslationInvariantMps)` or `Err(String)` on unknown model.
+fn build_named_ti_mps(model: &str) -> Result<TranslationInvariantMps, String> {
+    match model.to_ascii_lowercase().as_str() {
+        "aklt" => Ok(TranslationInvariantMps::aklt()),
+        "ghz" => Ok(TranslationInvariantMps::ghz(2)),
+        "cluster" | "cluster-1d" | "cluster_1d" => Ok(TranslationInvariantMps::cluster_1d()),
+        "product" | "product-spin1" | "product_spin1" => {
+            Ok(TranslationInvariantMps::product_spin1())
+        }
+        other => Err(format!(
+            "Unknown MPS model '{}'. Expected aklt, ghz, cluster, or product.",
+            other
+        )),
+    }
+}
+
+/// Handles `manybody inspect --model aklt|ghz|cluster|product [--max-block 3]`.
+///
+/// @param args Arguments following `manybody inspect`.
+/// @return JSON report combining transfer-matrix spectrum and Condition C1 injectivity ranks.
+fn handle_manybody_inspect(args: &[String]) -> Result<String, String> {
+    let model = get_flag_value(args, "--model").ok_or_else(|| {
+        "Usage: qlang manybody inspect --model aklt|ghz|cluster|product [--max-block 3]".to_string()
+    })?;
+    let max_block = get_flag_usize(args, "--max-block")?.unwrap_or(3);
+    let mps = build_named_ti_mps(&model)?;
+    let transfer = mps.analyze_transfer_matrix()?;
+    let injectivity = mps.check_injectivity(max_block)?;
+
+    Ok(format!(
+        "{{\"model\":\"{}\",\"physicalDim\":{},\"bondDim\":{},\"transferMatrix\":{},\"injectivity\":{}}}",
+        escape_json_str(mps.get_name()),
+        mps.get_physical_dim(),
+        mps.get_bond_dim(),
+        transfer.to_json(),
+        injectivity.to_json()
+    ))
+}
+
+/// Handles `manybody parent --model aklt|ghz|cluster|product [--block 2] [--sites 4]`.
+///
+/// @param args Arguments following `manybody parent`.
+/// @return JSON serialization of `ParentHamiltonianReport`.
+fn handle_manybody_parent(args: &[String]) -> Result<String, String> {
+    let model = get_flag_value(args, "--model").ok_or_else(|| {
+        "Usage: qlang manybody parent --model aklt|ghz|cluster|product [--block 2] [--sites 4]"
+            .to_string()
+    })?;
+    let block = get_flag_usize(args, "--block")?.unwrap_or(2);
+    let sites = get_flag_usize(args, "--sites")?.unwrap_or(4);
+    let mps = build_named_ti_mps(&model)?;
+    let report = mps.analyze_parent_hamiltonian(block, sites)?;
+    Ok(report.to_json())
+}
+
+/// Handles `manybody spt --model aklt|product|cluster [--max-r 6]`.
+///
+/// @param args Arguments following `manybody spt`.
+/// @return JSON serialization of `SptPhaseReport`.
+fn handle_manybody_spt(args: &[String]) -> Result<String, String> {
+    let model = get_flag_value(args, "--model").ok_or_else(|| {
+        "Usage: qlang manybody spt --model aklt|product|cluster [--max-r 6]".to_string()
+    })?;
+    let max_r = get_flag_usize(args, "--max-r")?.unwrap_or(6);
+    let mps = build_named_ti_mps(&model)?;
+    let report = analyze_spt_phase(&mps, max_r)?;
+    Ok(report.to_json())
+}
+
+/// Handles `manybody dmrg --model tfim|heisenberg|aklt [--sites 8] [--max-bond 16] [--sweeps 6] [--j 1.0] [--h 1.0] [--jz 1.0] [--cutoff 1e-12] [--seed 42]`.
+///
+/// @param args Arguments following `manybody dmrg`.
+/// @return JSON serialization of `DmrgReport`.
+fn handle_manybody_dmrg(args: &[String]) -> Result<String, String> {
+    let model = get_flag_value(args, "--model").ok_or_else(|| {
+        "Usage: qlang manybody dmrg --model tfim|heisenberg|aklt [--sites 8] [--max-bond 16] [--sweeps 6] [--j 1.0] [--h 1.0] [--seed 42]"
+            .to_string()
+    })?;
+    let sites = get_flag_usize(args, "--sites")?.unwrap_or(8);
+    let max_bond = get_flag_usize(args, "--max-bond")?.unwrap_or(16);
+    let sweeps = get_flag_usize(args, "--sweeps")?.unwrap_or(6);
+    let j = get_flag_f64(args, "--j")?.unwrap_or(1.0);
+    let h = get_flag_f64(args, "--h")?.unwrap_or(1.0);
+    let jz = get_flag_f64(args, "--jz")?.unwrap_or(j);
+    let cutoff = get_flag_f64(args, "--cutoff")?.unwrap_or(DEFAULT_MPS_SVD_CUTOFF);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let mpo = match model.to_ascii_lowercase().as_str() {
+        "tfim" | "ising" => Mpo::transverse_field_ising(sites, j, h)?,
+        "heisenberg" | "xxz" | "xxx" => Mpo::heisenberg_xxz(sites, j, jz)?,
+        "aklt" => Mpo::aklt_chain(sites)?,
+        other => {
+            return Err(format!(
+                "Unknown DMRG model '{}'. Expected tfim, heisenberg, or aklt.",
+                other
+            ));
+        }
+    };
+
+    let report = run_two_site_dmrg(&mpo, max_bond, sweeps, cutoff, seed)?;
+    Ok(report.to_json())
 }

@@ -69,7 +69,8 @@ fn print_usage() {
          \tqlang crypto <teleport|superdense|bb84|key-rate|cq-secrecy> [flags]\n\
          \tqlang qecc <inspect|recover|discretize|noise> [flags]\n\
          \tqlang metrology <scaling|infer|qfim> [flags]\n\
-         \tqlang iqp <inspect|expectation|mmd|grad-variance> [flags]"
+         \tqlang iqp <inspect|expectation|mmd|grad-variance> [flags]\n\
+         \tqlang manybody <inspect|parent|spt|dmrg> [flags]"
     );
 }
 
