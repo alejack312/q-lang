@@ -133,6 +133,18 @@
         <button id="transpileBtn">Transpile (CFG SABRE + DD)</button>
         <button id="resourcesBtn">Estimate Resources &amp; Warnings</button>
       </div>
+      <div class="toolbar">
+        <select id="manybodyModel" aria-label="4EU+ Many-Body MPS model">
+          <option value="aklt">4EU+ MPS Model: Spin-1 AKLT (Injective SPT)</option>
+          <option value="ghz">4EU+ MPS Model: GHZ (Non-Injective)</option>
+          <option value="cluster">4EU+ MPS Model: 1D Cluster (SPT)</option>
+          <option value="product">4EU+ MPS Model: Spin-1 Product (Trivial)</option>
+        </select>
+        <button id="mbInspectBtn">Transfer Matrix &amp; C1</button>
+        <button id="mbParentBtn">Parent Hamiltonian</button>
+        <button id="mbSptBtn">SPT H² &amp; String Order</button>
+        <button id="mbDmrgBtn">Two-Site DMRG (AKLT)</button>
+      </div>
       <textarea id="editor" spellcheck="false"></textarea>
     </section>
 
@@ -200,6 +212,7 @@
     const presetEl = document.getElementById("preset");
     const targetEl = document.getElementById("targetSelect");
     const basisEl = document.getElementById("basisSelect");
+    const mbModelEl = document.getElementById("manybodyModel");
     editorEl.value = PRESETS.teleport;
     presetEl.value = "teleport";
 
@@ -294,6 +307,19 @@
         "--basis",
         basisEl.value,
       ]);
+    });
+    document.getElementById("mbInspectBtn").addEventListener("click", () => {
+      runAction(["manybody", "inspect", "--model", mbModelEl.value, "--max-block", "3"]);
+    });
+    document.getElementById("mbParentBtn").addEventListener("click", () => {
+      runAction(["manybody", "parent", "--model", mbModelEl.value, "--block", "2", "--sites", "4"]);
+    });
+    document.getElementById("mbSptBtn").addEventListener("click", () => {
+      const m = mbModelEl.value === "ghz" ? "aklt" : mbModelEl.value;
+      runAction(["manybody", "spt", "--model", m, "--max-r", "6"]);
+    });
+    document.getElementById("mbDmrgBtn").addEventListener("click", () => {
+      runAction(["manybody", "dmrg", "--model", "aklt", "--sites", "6", "--max-bond", "8", "--sweeps", "6"]);
     });
   </script>
 </body>

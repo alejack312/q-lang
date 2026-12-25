@@ -16,6 +16,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   analyzeCqSecrecy,
+  analyzeParentHamiltonian,
+  analyzeSptPhase,
   bb84KeyRates,
   buildBraketTaskPayload,
   buildIbmRuntimePayload,
@@ -33,6 +35,7 @@ import {
   Graph,
   Hypergraph,
   initWasm,
+  inspectTiMps,
   MbqcPattern,
   planBennettPebbling,
   QlangWasmRuntime,
@@ -48,6 +51,7 @@ import {
   runStabilizer,
   runSuperdenseCoding,
   runTeleportation,
+  runTwoSiteDmrg,
   runVubqcVerification,
   setBackend,
   StabilizerCode,
@@ -899,4 +903,39 @@ test("Milestone 8 (MPS 64-qubit non-Clifford tensor-network simulator) runs dire
   assert.ok(Math.abs(mps.zExpectations[0] - Math.cos(0.7)) < 1e-6);
   assert.ok(mps.maxEntanglementEntropy > 0.0);
   assert.equal(mps.readouts.length, 1);
+});
+
+test("Milestone 10 (4EU+ Many-Body MPS Theory, Parent Hamiltonians, SPT H² & Two-Site DMRG) runs in WASM", () => {
+  const akltInspect = inspectTiMps("aklt", { maxBlock: 3 });
+  assert.equal(akltInspect.physicalDim, 3);
+  assert.equal(akltInspect.bondDim, 2);
+  assert.equal(akltInspect.transferMatrix.hasUniqueDominant, true);
+  assert.ok(
+    akltInspect.transferMatrix.correlationLength !== null &&
+      Math.abs(akltInspect.transferMatrix.correlationLength - 1 / Math.log(3)) < 1e-6,
+  );
+  assert.equal(akltInspect.injectivity.isInjective, true);
+  assert.equal(akltInspect.injectivity.injectivityLength, 2);
+
+  const ghzInspect = inspectTiMps("ghz", { maxBlock: 3 });
+  assert.equal(ghzInspect.injectivity.isInjective, false);
+  assert.equal(ghzInspect.transferMatrix.correlationLength, null);
+
+  const akltParent = analyzeParentHamiltonian("aklt", { block: 2, sites: 4 });
+  assert.equal(akltParent.isProjector, true);
+  assert.equal(akltParent.isFrustrationFree, true);
+  assert.equal(akltParent.periodicGroundDegeneracy, 1);
+  assert.ok(akltParent.periodicSpectralGap > 0.2);
+  assert.equal(akltParent.openGroundDegeneracy, 4);
+
+  const akltSpt = analyzeSptPhase("aklt", { maxR: 5 });
+  assert.equal(akltSpt.symmetryVerified, true);
+  assert.equal(akltSpt.isNontrivialSpt, true);
+  assert.ok(Math.abs(akltSpt.cocycleInvariant - -1.0) < 1e-8);
+  assert.ok(Math.abs(akltSpt.stringOrder[4].value - 4 / 9) < 1e-8);
+  assert.equal(akltSpt.isEntanglementSpectrumDegenerate, true);
+
+  const dmrgAklt = runTwoSiteDmrg("aklt", { sites: 6, maxBond: 8, sweeps: 6, seed: 42 });
+  assert.ok(Math.abs(dmrgAklt.groundEnergy) < 1e-8);
+  assert.equal(dmrgAklt.isEntanglementSpectrumDegenerate, true);
 });

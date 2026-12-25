@@ -1136,3 +1136,22 @@ export {
   type IonqJobPayload,
   type IonqSubmitOptions,
 } from "./providers.ts";
+
+export {
+  analyzeParentHamiltonian,
+  analyzeSptPhase,
+  inspectTiMps,
+  runTwoSiteDmrg,
+  type BlockRankEntry,
+  type ComplexEigenvalue,
+  type DistanceCorrelatorSample,
+  type DmrgModelName,
+  type DmrgOptions,
+  type DmrgOutcome,
+  type InjectivityOutcome,
+  type ManyBodyInspectOutcome,
+  type ParentHamiltonianOutcome,
+  type SptPhaseOutcome,
+  type TiMpsModelName,
+  type TransferMatrixOutcome,
+} from "./manybody.ts";

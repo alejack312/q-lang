@@ -569,6 +569,76 @@ class Graph:
         )
 
 
+def manybody_inspect(model: str = "aklt", *, max_block: int = 3) -> dict[str, Any]:
+    """Inspects a built-in TI-MPS (`aklt`, `ghz`, `cluster`, `product`): transfer matrix & Condition C1."""
+    return invoke_qlang_json(
+        ["manybody", "inspect", "--model", model, "--max-block", str(max_block)]
+    )
+
+
+def manybody_parent(
+    model: str = "aklt", *, block: int = 2, sites: int = 4
+) -> dict[str, Any]:
+    """Constructs and analyzes the canonical frustration-free parent Hamiltonian for a TI-MPS."""
+    return invoke_qlang_json(
+        [
+            "manybody",
+            "parent",
+            "--model",
+            model,
+            "--block",
+            str(block),
+            "--sites",
+            str(sites),
+        ]
+    )
+
+
+def manybody_spt(model: str = "aklt", *, max_r: int = 6) -> dict[str, Any]:
+    """Evaluates SPT H^2(Z2 x Z2, U(1)) cocycle, string order, and Schmidt spectrum degeneracy."""
+    return invoke_qlang_json(
+        ["manybody", "spt", "--model", model, "--max-r", str(max_r)]
+    )
+
+
+def manybody_dmrg(
+    model: str = "aklt",
+    *,
+    sites: int = 6,
+    max_bond: int = 12,
+    sweeps: int = 6,
+    j: float | None = None,
+    h: float | None = None,
+    jz: float | None = None,
+    cutoff: float | None = None,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Runs two-site variational DMRG on TFIM, Heisenberg XXZ, or spin-1 AKLT MPO."""
+    args = [
+        "manybody",
+        "dmrg",
+        "--model",
+        model,
+        "--sites",
+        str(sites),
+        "--max-bond",
+        str(max_bond),
+        "--sweeps",
+        str(sweeps),
+        "--seed",
+        str(seed),
+    ]
+    if j is not None:
+        args.extend(["--j", str(j)])
+    if h is not None:
+        args.extend(["--h", str(h)])
+    if jz is not None:
+        args.extend(["--jz", str(jz)])
+    if cutoff is not None:
+        args.extend(["--cutoff", str(cutoff)])
+    return invoke_qlang_json(args)
+
+
 from .jupyter import QlangMagicResult, execute_cell_magic, execute_line_magic, load_ipython_extension
 from .providers import (
     QlangProviderError,
@@ -607,6 +677,10 @@ __all__ = [
     "invoke_qlang",
     "invoke_qlang_json",
     "load_ipython_extension",
+    "manybody_dmrg",
+    "manybody_inspect",
+    "manybody_parent",
+    "manybody_spt",
     "mps",
     "param_shift",
     "pebble",

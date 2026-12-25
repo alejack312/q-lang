@@ -668,5 +668,30 @@ class TestCloudQpuProviders(unittest.TestCase):
         self.assertGreater(rep["maxEntanglementEntropy"], 0.0)
 
 
+    def test_18_manybody_aklt_parent_spt_and_dmrg_native_cdylib(self) -> None:
+        """Runs 4EU+ Many-Body MPS Theory, Parent Hamiltonians, SPT H^2, and Two-Site DMRG via q_lang.dll."""
+        insp = qlang.manybody_inspect("aklt", max_block=3)
+        self.assertTrue(insp["injectivity"]["isInjective"])
+        self.assertEqual(insp["injectivity"]["injectivityLength"], 2)
+        self.assertAlmostEqual(
+            insp["transferMatrix"]["correlationLength"], 1.0 / math.log(3.0), places=6
+        )
+
+        parent = qlang.manybody_parent("aklt", block=2, sites=4)
+        self.assertTrue(parent["isProjector"])
+        self.assertTrue(parent["isFrustrationFree"])
+        self.assertEqual(parent["periodicGroundDegeneracy"], 1)
+        self.assertEqual(parent["openGroundDegeneracy"], 4)
+
+        spt = qlang.manybody_spt("aklt", max_r=5)
+        self.assertTrue(spt["isNontrivialSpt"])
+        self.assertAlmostEqual(spt["cocycleInvariant"], -1.0, places=8)
+        self.assertAlmostEqual(spt["stringOrder"][-1]["value"], 4.0 / 9.0, places=8)
+
+        dmrg = qlang.manybody_dmrg("aklt", sites=6, max_bond=8, sweeps=6, seed=42)
+        self.assertAlmostEqual(dmrg["groundEnergy"], 0.0, places=8)
+        self.assertTrue(dmrg["isEntanglementSpectrumDegenerate"])
+
+
 if __name__ == "__main__":
     unittest.main()
