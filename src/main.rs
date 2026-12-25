@@ -47,13 +47,14 @@ fn print_usage() {
         "q-lang compiler & statevector/density-matrix simulator (v0.1.0)\n\n\
          USAGE:\n\
          \tqlang check <file.ql | --code \"...\">\n\
-         \tqlang run <file.ql> [--shots N] [--seed S] [--json]\n\
-         \tqlang eval --code \"<ql source>\" [--shots N] [--seed S] [--json]\n\
-         \tqlang qasm <file.ql | --code \"...\">\n\
+         \tqlang run <file.ql> [--shots N] [--seed S] [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
+         \tqlang eval --code \"<ql source>\" [--shots N] [--seed S] [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
+         \tqlang qasm <file.ql | --code \"...\"> [--uncompute-strategy space|gate|balanced:<K>]\n\
          \tqlang emit-ts <file.ql> [--out <file.ts>]\n\
-         \tqlang verify <file.ql | --code \"...\"> [--json]\n\
-         \tqlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--qasm]\n\
-         \tqlang resources <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all]\n\
+         \tqlang verify <file.ql | --code \"...\"> [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
+         \tqlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--uncompute-strategy space|gate|balanced:<K>] [--qasm]\n\
+         \tqlang resources <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--uncompute-strategy space|gate|balanced:<K>]\n\
+         \tqlang pebble --steps <N> [--budget <K>] [--strategy space|gate|balanced:<K>]\n\
          \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\
          \tqlang mbqc <graph-state|pattern|ubqc|vubqc> [flags]\n\
          \tqlang alg <maxcut|adiabatic-grover|bv|shor> [flags]\n\

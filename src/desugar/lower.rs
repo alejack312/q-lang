@@ -5,7 +5,7 @@
 //! desugars high-level dot-operator quantum algorithms into a flat `Circuit`.
 //!
 //! @author Ramiro Labs / q-lang contributors
-//! @depends desugar::algorithms, ir::circuit, ir::graph, syntax::ast, syntax::span
+//! @depends desugar::algorithms, desugar::pebble, desugar::uncompute, ir::circuit, ir::graph, syntax::ast, syntax::span
 
 use crate::algorithms::adiabatic::synthesize_adiabatic_maxcut;
 use crate::algorithms::bernstein_vazirani::{synthesize_bernstein_vazirani, OracleMode};
@@ -13,7 +13,8 @@ use crate::desugar::algorithms::{
     emit_inverse_qft, emit_qft, synthesize_continuous_quantum_walk,
     synthesize_discrete_quantum_walk, synthesize_grover_search, synthesize_qpe,
 };
-use crate::desugar::uncompute::UncomputeStack;
+use crate::desugar::pebble::UncomputeStrategy;
+use crate::desugar::uncompute::{mutated_basis_qubits, FrameExitOutcome, UncomputeStack};
 use crate::iqp::circuit::{emit_iqp_into, iqp_expectation_mc};
 use crate::iqp::hypergraph::Hypergraph;
 use crate::iqp::init::{default_iqp_seed, InitScheme};
@@ -132,11 +133,21 @@ pub struct Lowerer {
 }
 
 impl Lowerer {
-    /// Constructs a new `Lowerer` targeting a `Circuit` named `program_name`.
+    /// Constructs a new `Lowerer` targeting a `Circuit` named `program_name` with the default
+    /// `SpaceOptimal` uncomputation strategy.
     ///
     /// @param program_name Logical name assigned to the generated IR `Circuit`.
     /// @return Fresh `Lowerer` seeded with built-in constants (`pi`, `Graph`).
     pub fn new(program_name: impl Into<String>) -> Self {
+        Self::with_strategy(program_name, UncomputeStrategy::SpaceOptimal)
+    }
+
+    /// Constructs a new `Lowerer` targeting `program_name` with an explicit `UncomputeStrategy`.
+    ///
+    /// @param program_name Logical name assigned to the generated IR `Circuit`.
+    /// @param strategy Uncomputation and ancilla recycling strategy.
+    /// @return Fresh `Lowerer` seeded with built-in constants (`pi`, `Graph`).
+    pub fn with_strategy(program_name: impl Into<String>, strategy: UncomputeStrategy) -> Self {
         let mut root = HashMap::new();
         root.insert("pi".to_string(), CompileValue::Float(PI));
         root.insert("Graph".to_string(), CompileValue::GraphNamespace);
@@ -153,7 +164,7 @@ impl Lowerer {
             scopes: vec![root],
             circuit_decls: HashMap::new(),
             readout_counter: 0,
-            uncompute: UncomputeStack::new(),
+            uncompute: UncomputeStack::with_strategy(strategy),
         }
     }
 
@@ -215,14 +226,14 @@ impl Lowerer {
                     for inner in body {
                         if let Some(ret) = self.lower_statement(inner)? {
                             self.uncompute
-                                .pop_block_scope_and_uncompute(&mut self.circuit)
+                                .pop_block_scope_and_uncompute(&mut self.circuit, false)
                                 .map_err(|msg| LowerError::new(msg, *span))?;
                             self.pop_scope();
                             return Ok(Some(ret));
                         }
                     }
                     self.uncompute
-                        .pop_block_scope_and_uncompute(&mut self.circuit)
+                        .pop_block_scope_and_uncompute(&mut self.circuit, false)
                         .map_err(|msg| LowerError::new(msg, *span))?;
                     self.pop_scope();
                 }
@@ -260,7 +271,7 @@ impl Lowerer {
                     for inner in body {
                         if let Some(ret) = self.lower_statement(inner)? {
                             self.uncompute
-                                .pop_block_scope_and_uncompute(&mut self.circuit)
+                                .pop_block_scope_and_uncompute(&mut self.circuit, false)
                                 .map_err(|msg| LowerError::new(msg, *span))?;
                             self.pop_scope();
                             self.pop_scope();
@@ -268,7 +279,7 @@ impl Lowerer {
                         }
                     }
                     self.uncompute
-                        .pop_block_scope_and_uncompute(&mut self.circuit)
+                        .pop_block_scope_and_uncompute(&mut self.circuit, false)
                         .map_err(|msg| LowerError::new(msg, *span))?;
                     self.pop_scope();
 
@@ -307,14 +318,14 @@ impl Lowerer {
                     for inner in branch {
                         if let Some(ret) = self.lower_statement(inner)? {
                             self.uncompute
-                                .pop_block_scope_and_uncompute(&mut self.circuit)
+                                .pop_block_scope_and_uncompute(&mut self.circuit, false)
                                 .map_err(|msg| LowerError::new(msg, *span))?;
                             self.pop_scope();
                             return Ok(Some(ret));
                         }
                     }
                     self.uncompute
-                        .pop_block_scope_and_uncompute(&mut self.circuit)
+                        .pop_block_scope_and_uncompute(&mut self.circuit, false)
                         .map_err(|msg| LowerError::new(msg, *span))?;
                     self.pop_scope();
                     return Ok(None);
@@ -330,7 +341,7 @@ impl Lowerer {
                 for inner in then_branch {
                     if self.lower_statement(inner)?.is_some() {
                         self.uncompute
-                            .pop_block_scope_and_uncompute(&mut self.circuit)
+                            .pop_block_scope_and_uncompute(&mut self.circuit, true)
                             .map_err(|msg| LowerError::new(msg, *span))?;
                         self.pop_scope();
                         return Err(LowerError::new(
@@ -340,7 +351,7 @@ impl Lowerer {
                     }
                 }
                 self.uncompute
-                    .pop_block_scope_and_uncompute(&mut self.circuit)
+                    .pop_block_scope_and_uncompute(&mut self.circuit, true)
                     .map_err(|msg| LowerError::new(msg, *span))?;
                 self.pop_scope();
                 let then_ops = self.circuit.drain_ops_from(then_start);
@@ -351,7 +362,7 @@ impl Lowerer {
                 for inner in else_branch {
                     if self.lower_statement(inner)?.is_some() {
                         self.uncompute
-                            .pop_block_scope_and_uncompute(&mut self.circuit)
+                            .pop_block_scope_and_uncompute(&mut self.circuit, true)
                             .map_err(|msg| LowerError::new(msg, *span))?;
                         self.pop_scope();
                         return Err(LowerError::new(
@@ -361,7 +372,7 @@ impl Lowerer {
                     }
                 }
                 self.uncompute
-                    .pop_block_scope_and_uncompute(&mut self.circuit)
+                    .pop_block_scope_and_uncompute(&mut self.circuit, true)
                     .map_err(|msg| LowerError::new(msg, *span))?;
                 self.pop_scope();
                 let else_ops = self.circuit.drain_ops_from(else_start);
@@ -716,7 +727,7 @@ impl Lowerer {
     ) -> Result<CompileValue, LowerError> {
         match callee {
             "Qubit" => {
-                let q = self.circuit.allocate_qubit();
+                let q = self.uncompute.allocate_qubit(&mut self.circuit);
                 self.uncompute.register_ancilla(q);
                 Ok(CompileValue::Qubit(q))
             }
@@ -728,7 +739,9 @@ impl Lowerer {
                         span,
                     ));
                 }
-                let reg = self.circuit.allocate_register(count as usize);
+                let reg = self
+                    .uncompute
+                    .allocate_register(count as usize, &mut self.circuit);
                 self.uncompute.register_ancillas(&reg);
                 Ok(CompileValue::QRegister(reg))
             }
@@ -824,6 +837,8 @@ impl Lowerer {
                         }
                     }
                 }
+                self.uncompute
+                    .flush_deferred_if_mutated(&qubits, &mut self.circuit);
                 self.uncompute.mark_consumed_all(&qubits);
                 let name = self.allocate_readout_name(binding_hint, "measurement");
                 self.circuit
@@ -832,12 +847,16 @@ impl Lowerer {
             }
             "measureBit" => {
                 let q = self.expect_qubit(arguments[0].get_value(), span)?;
+                self.uncompute
+                    .flush_deferred_if_mutated(&[q], &mut self.circuit);
                 let target = self.circuit.allocate_cbit();
                 self.circuit.push_op(Op::MeasureBit { qubit: q, target });
                 Ok(CompileValue::Bit(target))
             }
             "reset" => {
                 let q = self.expect_qubit(arguments[0].get_value(), span)?;
+                self.uncompute
+                    .flush_deferred_if_mutated(&[q], &mut self.circuit);
                 self.circuit.push_op(Op::Reset(q));
                 Ok(CompileValue::Void)
             }
@@ -856,10 +875,16 @@ impl Lowerer {
         }
     }
 
-    /// Emits a single IR `Gate` into `self.circuit` and records it if it writes to a local ancilla.
+    /// Emits a single IR `Gate` into `self.circuit`, flushing any deferred ancillas whose
+    /// dependencies are mutated and recording `qfree` producers targeting live local ancillas.
     ///
     /// @param gate Quantum gate instruction to emit.
     fn emit_gate(&mut self, gate: Gate) {
+        let mutated = mutated_basis_qubits(&gate);
+        if !mutated.is_empty() {
+            self.uncompute
+                .flush_deferred_if_mutated(&mutated, &mut self.circuit);
+        }
         self.uncompute.record_single_gate_producer(&gate);
         self.circuit.push_gate(gate);
     }
@@ -916,9 +941,11 @@ impl Lowerer {
             }
         }
 
+        let is_unitary = matches!(decl.get_effect(), CircuitEffect::QFree | CircuitEffect::MFree);
+        let is_qfree = decl.get_effect() == CircuitEffect::QFree;
         let start_gate_idx = self.circuit.get_gates().len();
         self.push_scope();
-        self.uncompute.push_circuit_frame();
+        self.uncompute.push_circuit_frame(is_unitary);
         for (param, val) in decl.get_parameters().iter().zip(evaluated_args.into_iter()) {
             self.define_value(param.get_name().to_string(), val);
         }
@@ -930,35 +957,56 @@ impl Lowerer {
                 break;
             }
         }
-        self.uncompute
-            .pop_circuit_frame_and_uncompute(&mut self.circuit)
+        let exit_outcome = self
+            .uncompute
+            .pop_circuit_frame_and_uncompute(&mut self.circuit, is_qfree)
             .map_err(|msg| LowerError::new(msg, span))?;
         self.pop_scope();
 
-        if record_in_caller
-            && decl.get_effect() == CircuitEffect::QFree
-            && self.uncompute.is_active()
-        {
-            let emitted_gates = self.circuit.get_gates()[start_gate_idx..].to_vec();
+        if record_in_caller && is_qfree && self.uncompute.is_active() {
+            let (recorded_gates, pin_scratch) = match &exit_outcome {
+                FrameExitOutcome::EagerlyUncomputed(_) => (
+                    self.circuit.get_gates()[start_gate_idx..].to_vec(),
+                    true,
+                ),
+                FrameExitOutcome::DeferredToParent { deferred_targets } => {
+                    let filtered: Vec<Gate> = self.circuit.get_gates()[start_gate_idx..]
+                        .iter()
+                        .filter(|g| !gate_writes_only_deferred(g, deferred_targets))
+                        .cloned()
+                        .collect();
+                    (filtered, false)
+                }
+            };
             if mutable_quantum_targets.len() == 1 {
                 let target_qubits = &mutable_quantum_targets[0];
                 if target_qubits
                     .first()
                     .is_some_and(|&q| self.uncompute.owns_live_ancilla(q))
                 {
-                    self.uncompute
-                        .record_qfree_call_producer(target_qubits, emitted_gates);
+                    self.uncompute.record_qfree_call_producer(
+                        target_qubits,
+                        recorded_gates,
+                        pin_scratch,
+                    );
                 }
             } else if mutable_quantum_targets.is_empty() {
                 match &returned {
                     CompileValue::Qubit(q) => {
                         self.uncompute.register_ancilla(*q);
-                        self.uncompute
-                            .record_qfree_call_producer(&[*q], emitted_gates);
+                        self.uncompute.record_qfree_call_producer(
+                            &[*q],
+                            recorded_gates,
+                            pin_scratch,
+                        );
                     }
                     CompileValue::QRegister(qs) => {
                         self.uncompute.register_ancillas(qs);
-                        self.uncompute.record_qfree_call_producer(qs, emitted_gates);
+                        self.uncompute.record_qfree_call_producer(
+                            qs,
+                            recorded_gates,
+                            pin_scratch,
+                        );
                     }
                     _ => {}
                 }
@@ -1055,7 +1103,7 @@ impl Lowerer {
                 .is_some_and(|&q| self.uncompute.owns_live_ancilla(q))
             {
                 self.uncompute
-                    .record_qfree_call_producer(target_qubits, adjoint_gates);
+                    .record_qfree_call_producer(target_qubits, adjoint_gates, true);
             }
         }
 
@@ -1713,6 +1761,8 @@ impl Lowerer {
                 Ok(CompileValue::ReadoutRef(name))
             }
             "measureAll" => {
+                self.uncompute
+                    .flush_deferred_if_mutated(reg, &mut self.circuit);
                 self.uncompute.mark_consumed_all(reg);
                 let name = self.allocate_readout_name(binding_hint, "register_measurement");
                 self.circuit.push_readout(Readout::new(
@@ -1867,6 +1917,8 @@ impl Lowerer {
                 Ok(CompileValue::Void)
             }
             "measure" => {
+                self.uncompute
+                    .flush_deferred_if_mutated(&[qubit], &mut self.circuit);
                 self.uncompute.mark_consumed(qubit);
                 let name = self.allocate_readout_name(binding_hint, "qubit_measurement");
                 self.circuit.push_readout(Readout::new(
@@ -1877,11 +1929,15 @@ impl Lowerer {
                 Ok(CompileValue::ReadoutRef(name))
             }
             "measureBit" => {
+                self.uncompute
+                    .flush_deferred_if_mutated(&[qubit], &mut self.circuit);
                 let target = self.circuit.allocate_cbit();
                 self.circuit.push_op(Op::MeasureBit { qubit, target });
                 Ok(CompileValue::Bit(target))
             }
             "reset" => {
+                self.uncompute
+                    .flush_deferred_if_mutated(&[qubit], &mut self.circuit);
                 self.circuit.push_op(Op::Reset(qubit));
                 Ok(CompileValue::Void)
             }
@@ -3466,5 +3522,21 @@ impl Lowerer {
             }
         }
         None
+    }
+}
+
+/// Returns `true` if `gate` is a `qfree` gate whose written target(s) belong exclusively
+/// to `deferred_targets` (meaning its uncomputation record was already merged into the parent).
+///
+/// @param gate Forward IR gate emitted by a deferred child `qfree` call.
+/// @param deferred_targets Set of child ancilla `QubitId`s merged into the enclosing scope.
+/// @return `true` when `gate` only mutates already-deferred child ancillas.
+fn gate_writes_only_deferred(gate: &Gate, deferred_targets: &HashSet<QubitId>) -> bool {
+    match gate {
+        Gate::X(target) | Gate::Cx { target, .. } | Gate::Ccx { target, .. } => {
+            deferred_targets.contains(target)
+        }
+        Gate::Swap(a, b) => deferred_targets.contains(a) && deferred_targets.contains(b),
+        _ => false,
     }
 }
