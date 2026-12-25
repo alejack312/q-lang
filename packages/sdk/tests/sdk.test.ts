@@ -17,6 +17,9 @@ import { fileURLToPath } from "node:url";
 import {
   analyzeCqSecrecy,
   bb84KeyRates,
+  buildBraketTaskPayload,
+  buildIbmRuntimePayload,
+  buildIonqJobPayload,
   checkSource,
   compareSqlVsHeisenberg,
   compileToOpenQasm,
@@ -47,6 +50,7 @@ import {
   runVubqcVerification,
   setBackend,
   StabilizerCode,
+  submitIonqJob,
   transpileSource,
   unambiguousStateDiscrimination,
   verifySource,
@@ -785,4 +789,95 @@ test("Milestones 4–7 (parametric VQE, dynamic CFG routing + DD, Bennett pebbli
   assert.equal(sym.verified, true);
   assert.equal(sym.status, "proven_equivalent");
   assert.equal(sym.numQubits, 100);
+});
+
+test("Milestone 9 Cloud QPU adapters (IBM Runtime, Amazon Braket, IonQ REST) run in WASM with mocked fetch", async () => {
+  const walkSrc = [
+    "let g: Graph = Graph.complete(4);",
+    "let walk: WalkResult = g.quantumWalk(marked: [3], steps: 1);",
+  ].join("\n");
+
+  // 1. IBM Quantum Runtime SamplerV2 payload
+  const ibm = buildIbmRuntimePayload(walkSrc, {
+    backendName: "ibm_torino",
+    target: "heavy-hex",
+    basis: "ibm-heron",
+    shots: 2048,
+    dynamicalDecoupling: true,
+  });
+  assert.equal(ibm.program_id, "sampler");
+  assert.equal(ibm.backend, "ibm_torino");
+  assert.equal(ibm.params.version, 2);
+  assert.equal(ibm.params.options.default_shots, 2048);
+  const ibmQasm = ibm.params.pubs[0][0];
+  assert.ok(ibmQasm.startsWith("OPENQASM 3.0;"));
+  assert.ok(!ibmQasm.includes("{ }"));
+  assert.ok(ibmQasm.includes("cz "));
+  assert.equal(ibm.metadata.resources.opaqueUnitaryCount, 0);
+  assert.ok(ibm.metadata.warnings.some((w) => w.includes("Abstraction Cliff")));
+
+  // 2. Amazon Braket OpenQASM 3.0 task payload
+  const braket = buildBraketTaskPayload(walkSrc, {
+    deviceArn: "arn:aws:braket:::device/quantum-simulator/amazon/sv1",
+    target: "all-to-all",
+    basis: "ionq",
+    shots: 512,
+  });
+  assert.equal(braket.deviceArn, "arn:aws:braket:::device/quantum-simulator/amazon/sv1");
+  assert.equal(braket.shots, 512);
+  assert.equal(braket.action.braketSchemaHeader.name, "braket.ir.openqasm.program");
+  assert.ok(braket.action.source.startsWith("OPENQASM 3.0;"));
+  assert.ok(!braket.action.source.includes("{ }"));
+
+  // 3. IonQ job payload + mocked fetchImpl REST contract + HTTP error handling
+  const ionq = buildIonqJobPayload(walkSrc, {
+    targetBackend: "simulator",
+    shots: 1024,
+    name: "walk_k4_ts",
+  });
+  assert.equal(ionq.lang, "qasm3");
+  assert.equal(ionq.target, "simulator");
+  assert.equal(ionq.name, "walk_k4_ts");
+  assert.ok(ionq.body.startsWith("OPENQASM 3.0;"));
+  assert.ok(!ionq.body.includes("{ }"));
+
+  let capturedUrl = "";
+  let capturedMethod = "";
+  let capturedAuth = "";
+  let capturedBody = "";
+  const resp = await submitIonqJob(ionq, "ts-secret-key", {
+    baseUrl: "https://api.ionq.co/v0.3/",
+    fetchImpl: async (url, init) => {
+      capturedUrl = url;
+      capturedMethod = init?.method ?? "";
+      capturedAuth = init?.headers?.Authorization ?? "";
+      capturedBody = init?.body ?? "";
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: "ionq-ts-job-99", status: "submitted" }),
+      };
+    },
+  });
+  assert.equal(resp.id, "ionq-ts-job-99");
+  assert.equal(capturedUrl, "https://api.ionq.co/v0.3/jobs");
+  assert.equal(capturedMethod, "POST");
+  assert.equal(capturedAuth, "apiKey ts-secret-key");
+  const parsedBody = JSON.parse(capturedBody) as { body: string; lang: string };
+  assert.equal(parsedBody.lang, "qasm3");
+  assert.ok(parsedBody.body.startsWith("OPENQASM 3.0;"));
+  assert.ok(!parsedBody.body.includes("{ }"));
+
+  await assert.rejects(
+    () =>
+      submitIonqJob(ionq, "bad-key", {
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          statusText: "Unauthorized",
+          text: async () => '{"error":"invalid_api_key"}',
+        }),
+      }),
+    /HTTP 401/,
+  );
 });
