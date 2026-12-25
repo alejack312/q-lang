@@ -1049,6 +1049,14 @@ impl Circuit {
         }
     }
 
+    /// Removes `qubit` from the uncomputed-ancilla list (e.g., when a recycled wire is
+    /// re-acquired for a new allocation before being uncomputed again).
+    ///
+    /// @param qubit Qubit identifier to remove.
+    pub fn unmark_uncomputed_ancilla(&mut self, qubit: QubitId) {
+        self.uncomputed_ancillas.retain(|&q| q != qubit);
+    }
+
     /// Returns the slice of local ancilla `QubitId`s automatically uncomputed during lowering.
     ///
     /// @return Slice of uncomputed ancilla `QubitId`s.

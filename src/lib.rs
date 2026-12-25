@@ -32,6 +32,7 @@ pub mod wasm;
 use crate::codegen::qasm::emit_openqasm3;
 use crate::codegen::typescript::emit_typescript_bindings;
 use crate::desugar::lower::{LowerError, Lowerer};
+use crate::desugar::pebble::UncomputeStrategy;
 use crate::ir::circuit::Circuit;
 use crate::optimize::passes::{optimize_circuit, OptimizationReport};
 use crate::semantics::checker::TypeChecker;
@@ -124,6 +125,30 @@ impl CompilationOutput {
     }
 }
 
+/// Configuration controlling compilation passes such as automatic uncomputation strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompileOptions {
+    /// Strategy controlling ancilla uncomputation timing and physical qubit recycling.
+    pub uncompute_strategy: UncomputeStrategy,
+}
+
+impl CompileOptions {
+    /// Constructs a new `CompileOptions` with the given `uncompute_strategy`.
+    ///
+    /// @param uncompute_strategy Desired automatic uncomputation strategy.
+    /// @return Constructed `CompileOptions`.
+    pub fn new(uncompute_strategy: UncomputeStrategy) -> Self {
+        Self { uncompute_strategy }
+    }
+
+    /// Returns the configured `UncomputeStrategy`.
+    ///
+    /// @return Copy of `UncomputeStrategy`.
+    pub fn get_uncompute_strategy(&self) -> UncomputeStrategy {
+        self.uncompute_strategy
+    }
+}
+
 /// Parses and statically checks `.ql` source code without lowering or simulating.
 ///
 /// @param source UTF-8 `.ql` program text.
@@ -135,18 +160,33 @@ pub fn check_source(source: &str) -> Result<(), CompileError> {
         .map_err(CompileError::Semantic)
 }
 
-/// Compiles `.ql` source code into Core Quantum IR, optimizes it, and generates target outputs.
+/// Compiles `.ql` source code into Core Quantum IR using default `CompileOptions` (`SpaceOptimal`).
 ///
 /// @param program_name Logical circuit/module name.
 /// @param source UTF-8 `.ql` program text.
 /// @return `Ok(CompilationOutput)` or `Err(CompileError)` if any stage fails.
 pub fn compile_source(program_name: &str, source: &str) -> Result<CompilationOutput, CompileError> {
+    compile_source_with_options(program_name, source, &CompileOptions::default())
+}
+
+/// Compiles `.ql` source code into Core Quantum IR, optimizes it, and generates target outputs
+/// using explicit `CompileOptions`.
+///
+/// @param program_name Logical circuit/module name.
+/// @param source UTF-8 `.ql` program text.
+/// @param options Compiler configuration (including `UncomputeStrategy`).
+/// @return `Ok(CompilationOutput)` or `Err(CompileError)` if any stage fails.
+pub fn compile_source_with_options(
+    program_name: &str,
+    source: &str,
+    options: &CompileOptions,
+) -> Result<CompilationOutput, CompileError> {
     let program = parse_source(source).map_err(CompileError::Parse)?;
     TypeChecker::new()
         .check_program(&program)
         .map_err(CompileError::Semantic)?;
 
-    let unoptimized_circuit = Lowerer::new(program_name)
+    let unoptimized_circuit = Lowerer::with_strategy(program_name, options.uncompute_strategy)
         .lower_program(&program)
         .map_err(CompileError::Lower)?;
 
@@ -162,7 +202,7 @@ pub fn compile_source(program_name: &str, source: &str) -> Result<CompilationOut
     })
 }
 
-/// Compiles, optimizes, and runs differential statevector equivalence verification.
+/// Compiles, optimizes, and runs differential statevector equivalence verification using defaults.
 ///
 /// @param program_name Logical circuit/module name.
 /// @param source UTF-8 `.ql` program text.
@@ -171,7 +211,21 @@ pub fn compile_and_verify(
     program_name: &str,
     source: &str,
 ) -> Result<(CompilationOutput, f64), CompileError> {
-    let compiled = compile_source(program_name, source)?;
+    compile_and_verify_with_options(program_name, source, &CompileOptions::default())
+}
+
+/// Compiles, optimizes, and verifies equivalence using explicit `CompileOptions`.
+///
+/// @param program_name Logical circuit/module name.
+/// @param source UTF-8 `.ql` program text.
+/// @param options Compiler configuration (including `UncomputeStrategy`).
+/// @return `Ok((CompilationOutput, fidelity))` or `Err(CompileError)`.
+pub fn compile_and_verify_with_options(
+    program_name: &str,
+    source: &str,
+    options: &CompileOptions,
+) -> Result<(CompilationOutput, f64), CompileError> {
+    let compiled = compile_source_with_options(program_name, source, options)?;
     let fidelity = verify_circuit_equivalence(
         compiled.get_unoptimized_circuit(),
         compiled.get_optimized_circuit(),
@@ -181,7 +235,7 @@ pub fn compile_and_verify(
     Ok((compiled, fidelity))
 }
 
-/// Compiles and simulates `.ql` source code on the local statevector simulator.
+/// Compiles and simulates `.ql` source code on the local statevector simulator using defaults.
 ///
 /// @param program_name Logical circuit/module name.
 /// @param source UTF-8 `.ql` program text.
@@ -194,7 +248,25 @@ pub fn compile_and_run(
     shots: usize,
     seed: u64,
 ) -> Result<(CompilationOutput, SimulationReport), CompileError> {
-    let compiled = compile_source(program_name, source)?;
+    compile_and_run_with_options(program_name, source, shots, seed, &CompileOptions::default())
+}
+
+/// Compiles and simulates `.ql` source code using explicit `CompileOptions`.
+///
+/// @param program_name Logical circuit/module name.
+/// @param source UTF-8 `.ql` program text.
+/// @param shots Number of Born-rule measurement shots per readout.
+/// @param seed Deterministic PRNG seed.
+/// @param options Compiler configuration (including `UncomputeStrategy`).
+/// @return `Ok((CompilationOutput, SimulationReport))` or `Err(CompileError)`.
+pub fn compile_and_run_with_options(
+    program_name: &str,
+    source: &str,
+    shots: usize,
+    seed: u64,
+    options: &CompileOptions,
+) -> Result<(CompilationOutput, SimulationReport), CompileError> {
+    let compiled = compile_source_with_options(program_name, source, options)?;
     let report = run_simulation(compiled.get_optimized_circuit(), shots, seed)
         .map_err(CompileError::Simulation)?;
     Ok((compiled, report))

@@ -6,7 +6,7 @@
 //! execution in browsers (`wasm32-unknown-unknown`), Node.js, and the native CLI.
 //!
 //! @author Ramiro Labs / q-lang contributors
-//! @depends algorithms, codegen, crypto, ir, mbqc, metrology, optimize, qecc, qit, simulator
+//! @depends algorithms, codegen, crypto, desugar, ir, mbqc, metrology, optimize, qecc, qit, simulator
 
 use crate::algorithms::adiabatic::{run_adiabatic_grover, run_adiabatic_maxcut};
 use crate::algorithms::bernstein_vazirani::{synthesize_bernstein_vazirani, OracleMode};
@@ -41,13 +41,15 @@ use crate::qit::channel::{Povm, QuantumChannel};
 use crate::qit::matrix::Matrix;
 use crate::qit::state::DensityMatrix;
 use crate::simulator::complex::Complex;
+use crate::desugar::pebble::{PebbleDag, UncomputeStrategy};
 use crate::simulator::sampler::{run_simulation, SimulationReport, DEFAULT_SEED};
 use crate::simulator::statevector::{verify_circuit_equivalence, Statevector};
 use crate::transpile::resource::estimate_resources;
 use crate::transpile::target::{HardwareTarget, NativeBasis};
 use crate::transpile::transpile_circuit;
 use crate::{
-    check_source, compile_and_run, compile_and_verify, compile_source, DEFAULT_VERIFY_TOLERANCE,
+    check_source, compile_and_run_with_options, compile_and_verify_with_options,
+    compile_source_with_options, CompileOptions, DEFAULT_VERIFY_TOLERANCE,
 };
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
@@ -79,6 +81,7 @@ pub fn dispatch_command(args: &[String]) -> Result<String, String> {
         "transpile" => handle_transpile(&args[1..]),
         "resources" => handle_resources(&args[1..]),
         "param-shift" => handle_param_shift(&args[1..]),
+        "pebble" => handle_pebble(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -199,31 +202,33 @@ fn handle_check(args: &[String]) -> Result<String, String> {
     Ok("OK: syntax, static types, and quantum no-cloning checks passed.".to_string())
 }
 
-/// Handles `eval --code "<ql>" [--name N] [--bind "v0,v1,..."] [--shots N] [--seed S] [--json]`.
+/// Handles `eval --code "<ql>" [--name N] [--bind "v0,v1,..."] [--shots N] [--seed S] [--uncompute-strategy space|gate|balanced:<K>] [--json]`.
 ///
 /// @param args Arguments following `eval`.
 /// @return JSON or formatted human simulation summary.
 fn handle_eval(args: &[String]) -> Result<String, String> {
     let source = get_flag_value(args, "--code").ok_or_else(|| {
-        "Usage: qlang eval --code \"<source>\" [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--json]"
+        "Usage: qlang eval --code \"<source>\" [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--uncompute-strategy space|gate|balanced:<K>] [--json]"
             .to_string()
     })?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
     let shots = get_flag_usize(args, "--shots")?.unwrap_or(DEFAULT_SHOTS);
     let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+    let options = parse_compile_options(args)?;
     let as_json = args.iter().any(|a| a == "--json");
     let bind_raw = get_flag_value(args, "--bind");
 
     let (compiled, report) = if let Some(raw) = bind_raw {
         let values = parse_csv_f64(&raw)?;
-        let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+        let compiled =
+            compile_source_with_options(&name, &source, &options).map_err(|e| e.to_string())?;
         let bound = compiled.get_optimized_circuit().bind(&values)?;
         let report = run_simulation(&bound, shots, seed)?;
         (compiled, report)
     } else {
-        compile_and_run(&name, &source, shots, seed).map_err(|e| e.to_string())?
+        compile_and_run_with_options(&name, &source, shots, seed, &options)
+            .map_err(|e| e.to_string())?
     };
-
     if as_json {
         Ok(report.to_json())
     } else {
@@ -235,7 +240,7 @@ fn handle_eval(args: &[String]) -> Result<String, String> {
     }
 }
 
-/// Handles `qasm --code "<ql>" [--name N]` emitting optimized OpenQASM 3.0.
+/// Handles `qasm --code "<ql>" [--name N] [--uncompute-strategy space|gate|balanced:<K>]` emitting OpenQASM 3.0.
 ///
 /// @param args Arguments following `qasm`.
 /// @return OpenQASM 3.0 source string.
@@ -243,11 +248,12 @@ fn handle_qasm(args: &[String]) -> Result<String, String> {
     let source = get_flag_value(args, "--code")
         .ok_or_else(|| "Missing source string after --code".to_string())?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
-    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let options = parse_compile_options(args)?;
+    let compiled = compile_source_with_options(&name, &source, &options).map_err(|e| e.to_string())?;
     Ok(compiled.get_openqasm3().to_string())
 }
 
-/// Handles `emit-ts --code "<ql>" [--name N]` emitting typed TypeScript bindings.
+/// Handles `emit-ts --code "<ql>" [--name N] [--uncompute-strategy space|gate|balanced:<K>]` emitting TypeScript bindings.
 ///
 /// @param args Arguments following `emit-ts`.
 /// @return TypeScript bindings module string.
@@ -255,11 +261,12 @@ fn handle_emit_ts(args: &[String]) -> Result<String, String> {
     let source = get_flag_value(args, "--code")
         .ok_or_else(|| "Missing source string after --code".to_string())?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
-    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let options = parse_compile_options(args)?;
+    let compiled = compile_source_with_options(&name, &source, &options).map_err(|e| e.to_string())?;
     Ok(compiled.get_typescript().to_string())
 }
 
-/// Handles `verify --code "<ql>" [--name N] [--bind "v0,v1,..."] [--json]` proving optimizer equivalence differentially.
+/// Handles `verify --code "<ql>" [--name N] [--bind "v0,v1,..."] [--uncompute-strategy space|gate|balanced:<K>] [--json]` proving equivalence.
 ///
 /// @param args Arguments following `verify`.
 /// @return Verification summary string (human-readable or JSON).
@@ -267,21 +274,22 @@ fn handle_verify(args: &[String]) -> Result<String, String> {
     let source = get_flag_value(args, "--code")
         .ok_or_else(|| "Missing source string after --code".to_string())?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
+    let options = parse_compile_options(args)?;
     let as_json = args.iter().any(|a| a == "--json");
     let bind_raw = get_flag_value(args, "--bind");
 
     let (compiled, fidelity) = if let Some(raw) = bind_raw {
         let values = parse_csv_f64(&raw)?;
-        let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+        let compiled =
+            compile_source_with_options(&name, &source, &options).map_err(|e| e.to_string())?;
         let unopt_bound = compiled.get_unoptimized_circuit().bind(&values)?;
         let opt_bound = compiled.get_optimized_circuit().bind(&values)?;
         let fidelity =
             verify_circuit_equivalence(&unopt_bound, &opt_bound, DEFAULT_VERIFY_TOLERANCE)?;
         (compiled, fidelity)
     } else {
-        compile_and_verify(&name, &source).map_err(|e| e.to_string())?
+        compile_and_verify_with_options(&name, &source, &options).map_err(|e| e.to_string())?
     };
-
     let opt = compiled.get_optimization_report();
     if as_json {
         Ok(format!(
@@ -1591,9 +1599,10 @@ fn handle_transpile(args: &[String]) -> Result<String, String> {
     let target_kind =
         get_flag_value(args, "--target").unwrap_or_else(|| "all-to-all".to_string());
     let basis_override = get_flag_value(args, "--basis");
+    let options = parse_compile_options(args)?;
     let emit_qasm_only = args.iter().any(|a| a == "--qasm");
 
-    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let compiled = compile_source_with_options(&name, &source, &options).map_err(|e| e.to_string())?;
     let circuit = compiled.get_optimized_circuit();
     let target = build_cli_hardware_target(
         &target_kind,
@@ -1624,8 +1633,9 @@ fn handle_resources(args: &[String]) -> Result<String, String> {
     let target_kind =
         get_flag_value(args, "--target").unwrap_or_else(|| "heavy-hex".to_string());
     let basis_override = get_flag_value(args, "--basis");
+    let options = parse_compile_options(args)?;
 
-    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let compiled = compile_source_with_options(&name, &source, &options).map_err(|e| e.to_string())?;
     let circuit = compiled.get_optimized_circuit();
     let target = build_cli_hardware_target(
         &target_kind,
@@ -1854,4 +1864,84 @@ fn build_cli_hardware_target(
         target = target.with_basis(NativeBasis::from_name(basis_name)?);
     }
     Ok(target)
+}
+
+/// Parses optional `--uncompute-strategy space|gate|balanced:<K>` into `CompileOptions`.
+///
+/// @param args Command flag slice.
+/// @return `Ok(CompileOptions)` or `Err(String)` on invalid strategy syntax.
+fn parse_compile_options(args: &[String]) -> Result<CompileOptions, String> {
+    let strategy = match get_flag_value(args, "--uncompute-strategy") {
+        Some(raw) => UncomputeStrategy::from_name(&raw)?,
+        None => UncomputeStrategy::SpaceOptimal,
+    };
+    Ok(CompileOptions::new(strategy))
+}
+
+/// Handles `pebble --steps <N> [--budget <K>] [--strategy space|gate|balanced:<K>]`.
+///
+/// Solves Bennett's reversible pebble game on an `N`-step chain and returns a JSON report
+/// detailing peak ancillas, compute/uncompute counts, and space–time frontier comparisons
+/// against `GateOptimal` and `SpaceOptimal`.
+///
+/// @param args Arguments following `pebble`.
+/// @return JSON string describing the pebble schedule and space–time metrics.
+fn handle_pebble(args: &[String]) -> Result<String, String> {
+    let steps = get_flag_usize(args, "--steps")?.ok_or_else(|| {
+        "Usage: qlang pebble --steps <N> [--budget <K>] [--strategy space|gate|balanced:<K>]"
+            .to_string()
+    })?;
+    let dag = PebbleDag::linear_chain(steps)?;
+    let strategy = if let Some(budget) = get_flag_usize(args, "--budget")? {
+        if budget == 0 {
+            return Err("Balanced ancilla budget must be at least 1".to_string());
+        }
+        UncomputeStrategy::Balanced(budget)
+    } else if let Some(raw) = get_flag_value(args, "--strategy") {
+        UncomputeStrategy::from_name(&raw)?
+    } else {
+        UncomputeStrategy::SpaceOptimal
+    };
+
+    let schedule = dag.solve_for_dag(strategy)?;
+    let gate_opt = dag.solve_for_dag(UncomputeStrategy::GateOptimal)?;
+    let space_opt = dag.solve_for_dag(UncomputeStrategy::SpaceOptimal)?;
+    let min_ancillas = PebbleDag::min_chain_ancillas(steps);
+    let overhead_ratio = if gate_opt.get_total_steps() > 0 {
+        (schedule.get_total_steps() as f64) / (gate_opt.get_total_steps() as f64)
+    } else {
+        1.0
+    };
+    let ancilla_savings = gate_opt
+        .get_peak_ancillas()
+        .saturating_sub(schedule.get_peak_ancillas());
+
+    let actions_json: Vec<String> = schedule
+        .get_actions()
+        .iter()
+        .map(|a| format!("\"{}\"", a.to_compact_label()))
+        .collect();
+    let budget_json = match strategy {
+        UncomputeStrategy::Balanced(k) => k.to_string(),
+        _ => "null".to_string(),
+    };
+
+    Ok(format!(
+        "{{\"steps\":{},\"strategy\":\"{}\",\"budget\":{},\"minAncillas\":{},\"peakAncillas\":{},\"totalComputeSteps\":{},\"totalUncomputeSteps\":{},\"totalSteps\":{},\"gateOptimalAncillas\":{},\"gateOptimalSteps\":{},\"spaceOptimalAncillas\":{},\"spaceOptimalSteps\":{},\"ancillaSavings\":{},\"gateOverheadRatio\":{:.6},\"actions\":[{}]}}",
+        steps,
+        escape_json_str(&strategy.get_name()),
+        budget_json,
+        min_ancillas,
+        schedule.get_peak_ancillas(),
+        schedule.get_total_compute_steps(),
+        schedule.get_total_uncompute_steps(),
+        schedule.get_total_steps(),
+        gate_opt.get_peak_ancillas(),
+        gate_opt.get_total_steps(),
+        space_opt.get_peak_ancillas(),
+        space_opt.get_total_steps(),
+        ancilla_savings,
+        overhead_ratio,
+        actions_json.join(",")
+    ))
 }
