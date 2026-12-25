@@ -25,6 +25,7 @@ use crate::iqp::hypergraph::Hypergraph;
 use crate::iqp::init::InitScheme;
 use crate::ir::circuit::{Circuit, ReadoutKind};
 use crate::ir::graph::Graph;
+use crate::ir::param::ParamId;
 use crate::mbqc::blind::{run_ubqc_protocol1, run_vubqc_verification};
 use crate::mbqc::calculus::{OpenGraph, Pattern};
 use crate::mbqc::graph_state::{
@@ -40,14 +41,16 @@ use crate::qit::channel::{Povm, QuantumChannel};
 use crate::qit::matrix::Matrix;
 use crate::qit::state::DensityMatrix;
 use crate::simulator::complex::Complex;
-use crate::simulator::sampler::{SimulationReport, DEFAULT_SEED};
-use crate::simulator::statevector::Statevector;
+use crate::simulator::sampler::{run_simulation, SimulationReport, DEFAULT_SEED};
+use crate::simulator::statevector::{verify_circuit_equivalence, Statevector};
 use crate::transpile::resource::estimate_resources;
 use crate::transpile::target::{HardwareTarget, NativeBasis};
 use crate::transpile::transpile_circuit;
-use crate::{check_source, compile_and_run, compile_and_verify, compile_source};
+use crate::{
+    check_source, compile_and_run, compile_and_verify, compile_source, DEFAULT_VERIFY_TOLERANCE,
+};
 use std::collections::BTreeSet;
-use std::f64::consts::FRAC_1_SQRT_2;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 /// Default number of measurement shots when `--shots` is omitted.
 pub const DEFAULT_SHOTS: usize = 1024;
@@ -75,6 +78,7 @@ pub fn dispatch_command(args: &[String]) -> Result<String, String> {
         "iqp" => handle_iqp(&args[1..]),
         "transpile" => handle_transpile(&args[1..]),
         "resources" => handle_resources(&args[1..]),
+        "param-shift" => handle_param_shift(&args[1..]),
         unknown => Err(format!(
             "Unknown subcommand '{}'. Run 'qlang --help' for usage.",
             unknown
@@ -195,21 +199,31 @@ fn handle_check(args: &[String]) -> Result<String, String> {
     Ok("OK: syntax, static types, and quantum no-cloning checks passed.".to_string())
 }
 
-/// Handles `eval --code "<ql>" [--name N] [--shots N] [--seed S] [--json]`.
+/// Handles `eval --code "<ql>" [--name N] [--bind "v0,v1,..."] [--shots N] [--seed S] [--json]`.
 ///
 /// @param args Arguments following `eval`.
 /// @return JSON or formatted human simulation summary.
 fn handle_eval(args: &[String]) -> Result<String, String> {
     let source = get_flag_value(args, "--code").ok_or_else(|| {
-        "Usage: qlang eval --code \"<source>\" [--shots N] [--seed S] [--json]".to_string()
+        "Usage: qlang eval --code \"<source>\" [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--json]"
+            .to_string()
     })?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
     let shots = get_flag_usize(args, "--shots")?.unwrap_or(DEFAULT_SHOTS);
     let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
     let as_json = args.iter().any(|a| a == "--json");
+    let bind_raw = get_flag_value(args, "--bind");
 
-    let (compiled, report) =
-        compile_and_run(&name, &source, shots, seed).map_err(|e| e.to_string())?;
+    let (compiled, report) = if let Some(raw) = bind_raw {
+        let values = parse_csv_f64(&raw)?;
+        let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+        let bound = compiled.get_optimized_circuit().bind(&values)?;
+        let report = run_simulation(&bound, shots, seed)?;
+        (compiled, report)
+    } else {
+        compile_and_run(&name, &source, shots, seed).map_err(|e| e.to_string())?
+    };
+
     if as_json {
         Ok(report.to_json())
     } else {
@@ -245,7 +259,7 @@ fn handle_emit_ts(args: &[String]) -> Result<String, String> {
     Ok(compiled.get_typescript().to_string())
 }
 
-/// Handles `verify --code "<ql>" [--name N] [--json]` proving optimizer equivalence differentially.
+/// Handles `verify --code "<ql>" [--name N] [--bind "v0,v1,..."] [--json]` proving optimizer equivalence differentially.
 ///
 /// @param args Arguments following `verify`.
 /// @return Verification summary string (human-readable or JSON).
@@ -254,7 +268,20 @@ fn handle_verify(args: &[String]) -> Result<String, String> {
         .ok_or_else(|| "Missing source string after --code".to_string())?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
     let as_json = args.iter().any(|a| a == "--json");
-    let (compiled, fidelity) = compile_and_verify(&name, &source).map_err(|e| e.to_string())?;
+    let bind_raw = get_flag_value(args, "--bind");
+
+    let (compiled, fidelity) = if let Some(raw) = bind_raw {
+        let values = parse_csv_f64(&raw)?;
+        let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+        let unopt_bound = compiled.get_unoptimized_circuit().bind(&values)?;
+        let opt_bound = compiled.get_optimized_circuit().bind(&values)?;
+        let fidelity =
+            verify_circuit_equivalence(&unopt_bound, &opt_bound, DEFAULT_VERIFY_TOLERANCE)?;
+        (compiled, fidelity)
+    } else {
+        compile_and_verify(&name, &source).map_err(|e| e.to_string())?
+    };
+
     let opt = compiled.get_optimization_report();
     if as_json {
         Ok(format!(
@@ -1614,6 +1641,182 @@ fn handle_resources(args: &[String]) -> Result<String, String> {
         escape_json_str(target.get_basis().get_name()),
         estimate.to_json()
     ))
+}
+
+/// Handles `param-shift --code "<ql>" --param <idx|name> --values "v0,v1,..." [--shift S] [--shots N] [--seed S]`.
+///
+/// Evaluates the bound circuit at `values`, the shifted pair at $\vec{\theta} \pm s e_i$,
+/// and the exact analytic parameter-shift gradient (applying the chain rule across all gate
+/// occurrences of the target parameter).
+///
+/// @param args Arguments following `param-shift`.
+/// @return JSON payload string with bound probabilities, shifted energies, and exact gradients.
+fn handle_param_shift(args: &[String]) -> Result<String, String> {
+    let source = get_flag_value(args, "--code").ok_or_else(|| {
+        "Usage: qlang param-shift --code \"<ql>\" --param <idx> --values \"v0,v1,...\" [--shift S] [--shots N] [--seed S]"
+            .to_string()
+    })?;
+    let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
+    let param_raw =
+        get_flag_value(args, "--param").ok_or_else(|| "Missing --param flag".to_string())?;
+    let values_raw =
+        get_flag_value(args, "--values").ok_or_else(|| "Missing --values flag".to_string())?;
+    let shift = get_flag_f64(args, "--shift")?.unwrap_or(FRAC_PI_2);
+    let shots = get_flag_usize(args, "--shots")?.unwrap_or(DEFAULT_SHOTS);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let values = parse_csv_f64(&values_raw)?;
+    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let circuit = compiled.get_optimized_circuit();
+    let params = circuit.get_params();
+    if params.is_empty() {
+        return Err(format!(
+            "Circuit '{}' declares no symbolic parameters for param-shift",
+            name
+        ));
+    }
+
+    let param_idx = match param_raw.parse::<usize>() {
+        Ok(idx) => {
+            if idx >= params.len() {
+                return Err(format!(
+                    "Parameter index {} out of bounds ({} parameter(s) declared)",
+                    idx,
+                    params.len()
+                ));
+            }
+            idx
+        }
+        Err(_) => params
+            .iter()
+            .position(|p| p.get_name() == param_raw)
+            .ok_or_else(|| {
+                format!(
+                    "Unknown parameter '{}' in circuit '{}' (expected index 0..{} or declared name)",
+                    param_raw,
+                    name,
+                    params.len()
+                )
+            })?,
+    };
+    let param_id = ParamId::new(param_idx);
+    let param_name = params[param_idx].get_name();
+
+    let bound_center = circuit.bind(&values)?;
+    let center_probs = extract_exact_probabilities(&bound_center, shots, seed)?;
+    let center_z0 = expectation_z0(&center_probs);
+    let center_p0 = center_probs.first().copied().unwrap_or(0.0);
+
+    let (plus_circuit, minus_circuit) = circuit.parameter_shift_pair(param_id, &values, shift)?;
+    let plus_probs = extract_exact_probabilities(&plus_circuit, shots, seed)?;
+    let minus_probs = extract_exact_probabilities(&minus_circuit, shots, seed)?;
+    let plus_z0 = expectation_z0(&plus_probs);
+    let minus_z0 = expectation_z0(&minus_probs);
+
+    let shift_terms = circuit.parameter_shift_terms(param_id, &values, shift)?;
+    let num_terms = shift_terms.len();
+    let mut grad_probs = vec![0.0f64; center_probs.len()];
+    let mut grad_z0 = 0.0f64;
+    for (weight, term_plus, term_minus) in &shift_terms {
+        let p_plus = extract_exact_probabilities(term_plus, shots, seed)?;
+        let p_minus = extract_exact_probabilities(term_minus, shots, seed)?;
+        for (dst, (&pp, &pm)) in grad_probs
+            .iter_mut()
+            .zip(p_plus.iter().zip(p_minus.iter()))
+        {
+            *dst += weight * (pp - pm);
+        }
+        grad_z0 += weight * (expectation_z0(&p_plus) - expectation_z0(&p_minus));
+    }
+    let grad_p0 = grad_probs.first().copied().unwrap_or(0.0);
+
+    Ok(format!(
+        "{{\"circuitName\":\"{}\",\"paramIndex\":{},\"paramName\":\"{}\",\"paramValue\":{:.10},\"shift\":{:.10},\"numTerms\":{},\"shots\":{},\"seed\":{},\"expectationZ0\":{:.12},\"plusExpectationZ0\":{:.12},\"minusExpectationZ0\":{:.12},\"gradientExpectationZ0\":{:.12},\"probZero\":{:.12},\"gradientProbZero\":{:.12},\"probabilities\":[{}],\"plusProbabilities\":[{}],\"minusProbabilities\":[{}],\"gradientProbabilities\":[{}]}}",
+        escape_json_str(circuit.get_name()),
+        param_idx,
+        escape_json_str(param_name),
+        values[param_idx],
+        shift,
+        num_terms,
+        shots,
+        seed,
+        center_z0,
+        plus_z0,
+        minus_z0,
+        grad_z0,
+        center_p0,
+        grad_p0,
+        format_f64_csv(&center_probs),
+        format_f64_csv(&plus_probs),
+        format_f64_csv(&minus_probs),
+        format_f64_csv(&grad_probs)
+    ))
+}
+
+/// Extracts exact computational-basis probabilities from a bound `Circuit` (preferring its first readout).
+///
+/// @param circuit Bound numeric `Circuit`.
+/// @param shots Shot count passed to `run_simulation`.
+/// @param seed Deterministic RNG seed.
+/// @return Vector of exact probabilities summing to 1.0, or `Err(String)`.
+fn extract_exact_probabilities(
+    circuit: &Circuit,
+    shots: usize,
+    seed: u64,
+) -> Result<Vec<f64>, String> {
+    let report = run_simulation(circuit, shots, seed)?;
+    if let Some(first) = report.get_outcomes().first() {
+        Ok(first.get_probabilities().to_vec())
+    } else {
+        let state = Statevector::simulate(circuit)?;
+        Ok(state.get_amplitudes().iter().map(|a| a.norm_sq()).collect())
+    }
+}
+
+/// Computes the $\langle Z_0 \rangle = \sum_x (-1)^{x_0} p_x$ expectation value from basis probabilities.
+///
+/// @param probs Probability distribution indexed by computational basis integer $x$.
+/// @return Expectation value in `[-1.0, 1.0]`.
+fn expectation_z0(probs: &[f64]) -> f64 {
+    probs
+        .iter()
+        .enumerate()
+        .map(|(x, &p)| if (x & 1) == 0 { p } else { -p })
+        .sum()
+}
+
+/// Formats a slice of `f64` values as a comma-separated JSON number sequence.
+///
+/// @param values Floating-point slice.
+/// @return Comma-separated formatted string.
+fn format_f64_csv(values: &[f64]) -> String {
+    values
+        .iter()
+        .map(|v| format!("{:.12}", v))
+        .collect::<Vec<String>>()
+        .join(",")
+}
+
+/// Parses a comma-separated list of finite floating-point values (e.g., `"0.5,1.2,-0.3"`).
+///
+/// @param raw Comma-separated string.
+/// @return Vector of `f64` values or `Err(String)`.
+fn parse_csv_f64(raw: &str) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    for token in raw.split(',').filter(|s| !s.trim().is_empty()) {
+        let val = token
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid float '{}' in comma-separated list", token))?;
+        if !val.is_finite() {
+            return Err(format!(
+                "Non-finite float '{}' in comma-separated list",
+                token
+            ));
+        }
+        out.push(val);
+    }
+    Ok(out)
 }
 
 /// Constructs a `HardwareTarget` from CLI `--target` and optional `--basis` flags.

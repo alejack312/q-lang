@@ -183,14 +183,22 @@ pub fn estimate_resources(
             | Gate::Rx(_, _)
             | Gate::Ry(_, _)
             | Gate::Rz(_, _)
-            | Gate::Phase(_, _) => {
+            | Gate::Phase(_, _)
+            | Gate::RxParam(_, _)
+            | Gate::RyParam(_, _)
+            | Gate::RzParam(_, _)
+            | Gate::PhaseParam(_, _) => {
                 single_qubit_gates += 1;
             }
             Gate::T(_) | Gate::Tdg(_) => {
                 single_qubit_gates += 1;
                 t_count += 1;
             }
-            Gate::Cx { .. } | Gate::Cz { .. } | Gate::Swap(_, _) | Gate::CPhase { .. } => {
+            Gate::Cx { .. }
+            | Gate::Cz { .. }
+            | Gate::Swap(_, _)
+            | Gate::CPhase { .. }
+            | Gate::CPhaseParam { .. } => {
                 two_qubit_gates += 1;
                 advance_entangling_depth(gate, &mut layer_2q, &mut two_qubit_depth);
             }

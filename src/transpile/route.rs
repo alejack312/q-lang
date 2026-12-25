@@ -207,7 +207,8 @@ pub(crate) fn route_circuit_sabre(
         n_physical,
         best.routed_gates,
         remapped_readouts,
-    );
+    )
+    .with_params(circuit.get_params().to_vec());
 
     Ok(RoutingPass {
         circuit: routed_circuit,
@@ -701,6 +702,19 @@ fn remap_gate_with_slice(gate: &Gate, map: &[usize]) -> Gate {
             control: r(*control),
             target: r(*target),
             angle: *angle,
+        },
+        Gate::RxParam(q, a) => Gate::RxParam(r(*q), a.clone()),
+        Gate::RyParam(q, a) => Gate::RyParam(r(*q), a.clone()),
+        Gate::RzParam(q, a) => Gate::RzParam(r(*q), a.clone()),
+        Gate::PhaseParam(q, a) => Gate::PhaseParam(r(*q), a.clone()),
+        Gate::CPhaseParam {
+            control,
+            target,
+            angle,
+        } => Gate::CPhaseParam {
+            control: r(*control),
+            target: r(*target),
+            angle: angle.clone(),
         },
         Gate::Swap(a, b) => Gate::Swap(r(*a), r(*b)),
         Gate::Ccx {

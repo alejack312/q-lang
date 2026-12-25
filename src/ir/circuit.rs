@@ -7,8 +7,10 @@
 //! code generators all consume this single canonical IR.
 //!
 //! @author Ramiro Labs / q-lang contributors
-//! @depends std::fmt
+//! @depends ir::param, std::fmt
 
+use crate::ir::param::{AngleExpr, ParamDecl, ParamId};
+use std::collections::HashMap;
 use std::fmt;
 
 /// Zero-based index identifying a physical/logical qubit inside a compiled `Circuit`.
@@ -129,6 +131,81 @@ pub enum Op {
     },
 }
 
+impl Op {
+    /// Recursively binds all symbolic parameters inside this `Op` to concrete angles.
+    ///
+    /// @param values Concrete parameter vector indexed by `ParamId::get_index()`.
+    /// @return Concrete `Op` with all `*Param` gates resolved to numeric gates, or `Err(String)`.
+    pub fn bind_params(&self, values: &[f64]) -> Result<Op, String> {
+        match self {
+            Op::Gate(gate) => Ok(Op::Gate(gate.bind_params(values)?)),
+            Op::MeasureBit { qubit, target } => Ok(Op::MeasureBit {
+                qubit: *qubit,
+                target: *target,
+            }),
+            Op::Reset(qubit) => Ok(Op::Reset(*qubit)),
+            Op::IfBit {
+                condition,
+                then_ops,
+                else_ops,
+            } => {
+                let bound_then: Result<Vec<Op>, String> =
+                    then_ops.iter().map(|op| op.bind_params(values)).collect();
+                let bound_else: Result<Vec<Op>, String> =
+                    else_ops.iter().map(|op| op.bind_params(values)).collect();
+                Ok(Op::IfBit {
+                    condition: condition.clone(),
+                    then_ops: bound_then?,
+                    else_ops: bound_else?,
+                })
+            }
+            Op::WhileBit {
+                condition,
+                max_iterations,
+                body,
+            } => {
+                let bound_body: Result<Vec<Op>, String> =
+                    body.iter().map(|op| op.bind_params(values)).collect();
+                Ok(Op::WhileBit {
+                    condition: condition.clone(),
+                    max_iterations: *max_iterations,
+                    body: bound_body?,
+                })
+            }
+        }
+    }
+
+    /// Recursively shifts symbolic parameter `param` by `delta` radians inside this `Op`.
+    ///
+    /// @param param Parameter identifier to shift.
+    /// @param delta Shift in radians.
+    /// @return Shifted `Op`.
+    pub fn shift_param(&self, param: ParamId, delta: f64) -> Op {
+        match self {
+            Op::Gate(gate) => Op::Gate(gate.shift_param(param, delta)),
+            Op::MeasureBit { .. } | Op::Reset(_) => self.clone(),
+            Op::IfBit {
+                condition,
+                then_ops,
+                else_ops,
+            } => Op::IfBit {
+                condition: condition.clone(),
+                then_ops: then_ops.iter().map(|op| op.shift_param(param, delta)).collect(),
+                else_ops: else_ops.iter().map(|op| op.shift_param(param, delta)).collect(),
+            },
+            Op::WhileBit {
+                condition,
+                max_iterations,
+                body,
+            } => Op::WhileBit {
+                condition: condition.clone(),
+                max_iterations: *max_iterations,
+                body: body.iter().map(|op| op.shift_param(param, delta)).collect(),
+            },
+        }
+    }
+}
+
 /// Complex amplitude pair `(re, im)` stored in IR unitary blocks and state preparations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Amplitude {
@@ -198,6 +275,20 @@ pub enum Gate {
         target: QubitId,
         angle: f64,
     },
+    /// Symbolic X-axis rotation $R_x(\theta(\vec{p}))$.
+    RxParam(QubitId, AngleExpr),
+    /// Symbolic Y-axis rotation $R_y(\theta(\vec{p}))$.
+    RyParam(QubitId, AngleExpr),
+    /// Symbolic Z-axis rotation $R_z(\theta(\vec{p}))$.
+    RzParam(QubitId, AngleExpr),
+    /// Symbolic diagonal phase gate $P(\theta(\vec{p}))$.
+    PhaseParam(QubitId, AngleExpr),
+    /// Symbolic controlled phase gate $CP(\theta(\vec{p}))$.
+    CPhaseParam {
+        control: QubitId,
+        target: QubitId,
+        angle: AngleExpr,
+    },
     /// Two-qubit SWAP gate.
     Swap(QubitId, QubitId),
     /// Doubly-controlled NOT (Toffoli) gate.
@@ -252,10 +343,17 @@ impl Gate {
             | Gate::Rx(q, _)
             | Gate::Ry(q, _)
             | Gate::Rz(q, _)
-            | Gate::Phase(q, _) => vec![*q],
+            | Gate::Phase(q, _)
+            | Gate::RxParam(q, _)
+            | Gate::RyParam(q, _)
+            | Gate::RzParam(q, _)
+            | Gate::PhaseParam(q, _) => vec![*q],
             Gate::Cx { control, target }
             | Gate::Cz { control, target }
             | Gate::CPhase {
+                control, target, ..
+            }
+            | Gate::CPhaseParam {
                 control, target, ..
             } => vec![*control, *target],
             Gate::Swap(a, b) => vec![*a, *b],
@@ -306,6 +404,19 @@ impl Gate {
                 target: *target,
                 angle: -*angle,
             }),
+            Gate::RxParam(q, expr) => Some(Gate::RxParam(*q, expr.neg())),
+            Gate::RyParam(q, expr) => Some(Gate::RyParam(*q, expr.neg())),
+            Gate::RzParam(q, expr) => Some(Gate::RzParam(*q, expr.neg())),
+            Gate::PhaseParam(q, expr) => Some(Gate::PhaseParam(*q, expr.neg())),
+            Gate::CPhaseParam {
+                control,
+                target,
+                angle,
+            } => Some(Gate::CPhaseParam {
+                control: *control,
+                target: *target,
+                angle: angle.neg(),
+            }),
             Gate::UnitaryMatrix {
                 label,
                 qubits,
@@ -346,7 +457,7 @@ impl Gate {
 
     /// Returns `true` if this gate is diagonal in the computational basis (preserves basis states up to phase).
     ///
-    /// @return Whether the gate is diagonal (`Z`, `S`, `Sdg`, `T`, `Tdg`, `Rz`, `Phase`, `Cz`, `CPhase`).
+    /// @return Whether the gate is diagonal (`Z`, `S`, `Sdg`, `T`, `Tdg`, `Rz`, `Phase`, `Cz`, `CPhase`, and symbolic counterparts).
     pub fn is_diagonal(&self) -> bool {
         matches!(
             self,
@@ -359,6 +470,9 @@ impl Gate {
                 | Gate::Phase(_, _)
                 | Gate::Cz { .. }
                 | Gate::CPhase { .. }
+                | Gate::RzParam(_, _)
+                | Gate::PhaseParam(_, _)
+                | Gate::CPhaseParam { .. }
         )
     }
 
@@ -367,6 +481,109 @@ impl Gate {
     /// @return Whether the gate is measurement-free and channel-free (`mfree`).
     pub fn is_mfree(&self) -> bool {
         !matches!(self, Gate::Channel { .. } | Gate::DensityPrep { .. })
+    }
+
+    /// Returns `true` if this gate carries an unbound symbolic `AngleExpr`.
+    ///
+    /// @return `true` for `RxParam`, `RyParam`, `RzParam`, `PhaseParam`, `CPhaseParam`.
+    pub fn is_parametric(&self) -> bool {
+        matches!(
+            self,
+            Gate::RxParam(_, _)
+                | Gate::RyParam(_, _)
+                | Gate::RzParam(_, _)
+                | Gate::PhaseParam(_, _)
+                | Gate::CPhaseParam { .. }
+        )
+    }
+
+    /// Evaluates any symbolic `AngleExpr` on this gate using `values` and lowers it to an unboxed numeric gate.
+    ///
+    /// @param values Concrete parameter vector indexed by `ParamId::get_index()`.
+    /// @return Concrete numeric `Gate` or `Err(String)` if parameter evaluation fails.
+    pub fn bind_params(&self, values: &[f64]) -> Result<Gate, String> {
+        match self {
+            Gate::RxParam(q, expr) => Ok(Gate::Rx(*q, expr.evaluate(values)?)),
+            Gate::RyParam(q, expr) => Ok(Gate::Ry(*q, expr.evaluate(values)?)),
+            Gate::RzParam(q, expr) => Ok(Gate::Rz(*q, expr.evaluate(values)?)),
+            Gate::PhaseParam(q, expr) => Ok(Gate::Phase(*q, expr.evaluate(values)?)),
+            Gate::CPhaseParam {
+                control,
+                target,
+                angle,
+            } => Ok(Gate::CPhase {
+                control: *control,
+                target: *target,
+                angle: angle.evaluate(values)?,
+            }),
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Symbolically shifts parameter `param` by `delta` radians inside this gate.
+    ///
+    /// @param param Parameter identifier to shift.
+    /// @param delta Shift amount in radians.
+    /// @return Shifted `Gate` (unchanged for non-parametric gates).
+    pub fn shift_param(&self, param: ParamId, delta: f64) -> Gate {
+        match self {
+            Gate::RxParam(q, expr) => Gate::RxParam(*q, expr.shift_param(param, delta)),
+            Gate::RyParam(q, expr) => Gate::RyParam(*q, expr.shift_param(param, delta)),
+            Gate::RzParam(q, expr) => Gate::RzParam(*q, expr.shift_param(param, delta)),
+            Gate::PhaseParam(q, expr) => Gate::PhaseParam(*q, expr.shift_param(param, delta)),
+            Gate::CPhaseParam {
+                control,
+                target,
+                angle,
+            } => Gate::CPhaseParam {
+                control: *control,
+                target: *target,
+                angle: angle.shift_param(param, delta),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Returns a reference to this gate's symbolic `AngleExpr` if it is a parametric gate.
+    ///
+    /// @return `Some(&AngleExpr)` for `*Param` gates, `None` otherwise.
+    pub fn get_param_angle(&self) -> Option<&AngleExpr> {
+        match self {
+            Gate::RxParam(_, expr)
+            | Gate::RyParam(_, expr)
+            | Gate::RzParam(_, expr)
+            | Gate::PhaseParam(_, expr)
+            | Gate::CPhaseParam { angle: expr, .. } => Some(expr),
+            _ => None,
+        }
+    }
+
+    /// Evaluates this gate with an explicit additive angle offset `angle_delta` applied directly to its own angle.
+    ///
+    /// @param values Concrete parameter vector.
+    /// @param angle_delta Additional offset in radians added to this gate's rotation angle.
+    /// @return Concrete numeric `Gate` or `Err(String)`.
+    pub fn bind_params_with_angle_delta(
+        &self,
+        values: &[f64],
+        angle_delta: f64,
+    ) -> Result<Gate, String> {
+        match self {
+            Gate::RxParam(q, expr) => Ok(Gate::Rx(*q, expr.evaluate(values)? + angle_delta)),
+            Gate::RyParam(q, expr) => Ok(Gate::Ry(*q, expr.evaluate(values)? + angle_delta)),
+            Gate::RzParam(q, expr) => Ok(Gate::Rz(*q, expr.evaluate(values)? + angle_delta)),
+            Gate::PhaseParam(q, expr) => Ok(Gate::Phase(*q, expr.evaluate(values)? + angle_delta)),
+            Gate::CPhaseParam {
+                control,
+                target,
+                angle,
+            } => Ok(Gate::CPhase {
+                control: *control,
+                target: *target,
+                angle: angle.evaluate(values)? + angle_delta,
+            }),
+            other => Ok(other.clone()),
+        }
     }
 }
 
@@ -455,6 +672,7 @@ pub struct Circuit {
     gates: Vec<Gate>,
     readouts: Vec<Readout>,
     uncomputed_ancillas: Vec<QubitId>,
+    params: Vec<ParamDecl>,
 }
 
 impl Circuit {
@@ -471,6 +689,7 @@ impl Circuit {
             gates: Vec::new(),
             readouts: Vec::new(),
             uncomputed_ancillas: Vec::new(),
+            params: Vec::new(),
         }
     }
 
@@ -514,6 +733,7 @@ impl Circuit {
             gates,
             readouts,
             uncomputed_ancillas,
+            params: Vec::new(),
         }
     }
 
@@ -562,7 +782,262 @@ impl Circuit {
             gates,
             readouts,
             uncomputed_ancillas,
+            params: Vec::new(),
         }
+    }
+
+    /// Attaches symbolic parameter declarations to this `Circuit` (builder helper).
+    ///
+    /// @param params Ordered symbolic `ParamDecl` declarations.
+    /// @return Updated `Circuit`.
+    pub fn with_params(mut self, params: Vec<ParamDecl>) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// Allocates a new symbolic variational parameter and returns its `ParamId`.
+    ///
+    /// @param name Parameter name (e.g., `"theta"` or `"theta_0"`).
+    /// @return Newly allocated `ParamId`.
+    pub fn allocate_param(&mut self, name: impl Into<String>) -> ParamId {
+        let id = ParamId::new(self.params.len());
+        self.params.push(ParamDecl::new(id, name));
+        id
+    }
+
+    /// Returns the slice of declared symbolic parameters on this `Circuit`.
+    ///
+    /// @return Slice of `ParamDecl`.
+    pub fn get_params(&self) -> &[ParamDecl] {
+        &self.params
+    }
+
+    /// Returns `true` if this circuit declares symbolic parameters or contains any parametric gate.
+    ///
+    /// @return `true` when symbolic parameters are present.
+    pub fn is_parametric(&self) -> bool {
+        !self.params.is_empty() || self.gates.iter().any(Gate::is_parametric)
+    }
+
+    /// Binds all symbolic parameters to concrete values `values` and returns a pure numeric `Circuit`.
+    ///
+    /// Preserves `num_qubits`, `num_cbits`, `readouts`, and `uncomputed_ancillas`, clearing `params`.
+    ///
+    /// @param values Slice of concrete parameter values in radians matching `self.get_params().len()`.
+    /// @return Bound numeric `Circuit` or `Err(String)` on length mismatch or non-finite values.
+    pub fn bind(&self, values: &[f64]) -> Result<Circuit, String> {
+        if values.len() != self.params.len() {
+            return Err(format!(
+                "Parameter binding length mismatch for circuit '{}': expected {} parameter(s), got {}",
+                self.name,
+                self.params.len(),
+                values.len()
+            ));
+        }
+        for (idx, &val) in values.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(format!(
+                    "Parameter '{}' (index {}) bound to non-finite value {}",
+                    self.params[idx].get_name(),
+                    idx,
+                    val
+                ));
+            }
+        }
+        let bound_ops: Result<Vec<Op>, String> =
+            self.ops.iter().map(|op| op.bind_params(values)).collect();
+        Ok(Circuit::from_ops_with_ancillas(
+            self.name.clone(),
+            self.num_qubits,
+            self.num_cbits,
+            bound_ops?,
+            self.readouts.clone(),
+            self.uncomputed_ancillas.clone(),
+        ))
+    }
+
+    /// Binds all symbolic parameters by parameter name and returns a pure numeric `Circuit`.
+    ///
+    /// @param bindings Slice of `(param_name, radians_value)` pairs.
+    /// @return Bound numeric `Circuit` or `Err(String)` if any name is unknown, duplicated, or missing.
+    pub fn bind_named(&self, bindings: &[(String, f64)]) -> Result<Circuit, String> {
+        let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(self.params.len());
+        for (idx, decl) in self.params.iter().enumerate() {
+            name_to_idx.insert(decl.get_name(), idx);
+        }
+
+        let mut values: Vec<Option<f64>> = vec![None; self.params.len()];
+        for (name, val) in bindings {
+            let Some(&idx) = name_to_idx.get(name.as_str()) else {
+                return Err(format!(
+                    "Unknown parameter '{}' for circuit '{}'",
+                    name, self.name
+                ));
+            };
+            if values[idx].is_some() {
+                return Err(format!(
+                    "Duplicate binding for parameter '{}' in circuit '{}'",
+                    name, self.name
+                ));
+            }
+            values[idx] = Some(*val);
+        }
+
+        let mut resolved = Vec::with_capacity(self.params.len());
+        for (idx, slot) in values.into_iter().enumerate() {
+            match slot {
+                Some(v) => resolved.push(v),
+                None => {
+                    return Err(format!(
+                        "Missing binding for parameter '{}' (index {}) in circuit '{}'",
+                        self.params[idx].get_name(),
+                        idx,
+                        self.name
+                    ));
+                }
+            }
+        }
+        self.bind(&resolved)
+    }
+
+    /// Produces the bound `(plus, minus)` circuit pair at $\vec{\theta} + s e_i$ and $\vec{\theta} - s e_i$.
+    ///
+    /// @param param_id Target parameter identifier to shift.
+    /// @param values Base concrete parameter vector $\vec{\theta}$.
+    /// @param shift Shift amount $s$ in radians (typically $\pi / 2$).
+    /// @return `Ok((plus_circuit, minus_circuit))` or `Err(String)` on invalid parameter or shift.
+    pub fn parameter_shift_pair(
+        &self,
+        param_id: ParamId,
+        values: &[f64],
+        shift: f64,
+    ) -> Result<(Circuit, Circuit), String> {
+        let idx = param_id.get_index();
+        if idx >= self.params.len() {
+            return Err(format!(
+                "Parameter index {} out of bounds for circuit '{}' ({} parameter(s))",
+                idx,
+                self.name,
+                self.params.len()
+            ));
+        }
+        if values.len() != self.params.len() {
+            return Err(format!(
+                "Parameter binding length mismatch for circuit '{}': expected {} parameter(s), got {}",
+                self.name,
+                self.params.len(),
+                values.len()
+            ));
+        }
+        if !shift.is_finite() || shift.sin().abs() < 1e-12 {
+            return Err(format!(
+                "Invalid parameter-shift delta {}: must be finite with sin(shift) != 0",
+                shift
+            ));
+        }
+        let mut plus_vals = values.to_vec();
+        let mut minus_vals = values.to_vec();
+        plus_vals[idx] += shift;
+        minus_vals[idx] -= shift;
+        Ok((self.bind(&plus_vals)?, self.bind(&minus_vals)?))
+    }
+
+    /// Generates exact chain-rule parameter-shift circuit terms for differentiating with respect to `param_id`.
+    ///
+    /// For every static gate occurrence $g$ whose symbolic angle depends on `param_id` with linear
+    /// coefficient $\alpha \neq 0$, returns `(weight, plus_circuit, minus_circuit)` where
+    /// $\text{weight} = \alpha / (2 \sin s)$ and `plus_circuit`/`minus_circuit` shift only gate $g$'s
+    /// rotation angle by $\pm s$. Summing $\text{weight} \cdot (f(\text{plus}) - f(\text{minus}))$
+    /// yields the exact analytic partial derivative $\partial f / \partial \theta_{\text{param}}$
+    /// even when a parameter is shared across multiple gates or multiplied by arbitrary scalars.
+    ///
+    /// @param param_id Target parameter identifier to differentiate with respect to.
+    /// @param values Base concrete parameter vector $\vec{\theta}$.
+    /// @param shift Shift amount $s$ in radians (typically $\pi / 2$).
+    /// @return Vector of `(weight, plus_circuit, minus_circuit)` tuples or `Err(String)`.
+    pub fn parameter_shift_terms(
+        &self,
+        param_id: ParamId,
+        values: &[f64],
+        shift: f64,
+    ) -> Result<Vec<(f64, Circuit, Circuit)>, String> {
+        let idx = param_id.get_index();
+        if idx >= self.params.len() {
+            return Err(format!(
+                "Parameter index {} out of bounds for circuit '{}' ({} parameter(s))",
+                idx,
+                self.name,
+                self.params.len()
+            ));
+        }
+        if values.len() != self.params.len() {
+            return Err(format!(
+                "Parameter binding length mismatch for circuit '{}': expected {} parameter(s), got {}",
+                self.name,
+                self.params.len(),
+                values.len()
+            ));
+        }
+        if !shift.is_finite() || shift.sin().abs() < 1e-12 {
+            return Err(format!(
+                "Invalid parameter-shift delta {}: must be finite with sin(shift) != 0",
+                shift
+            ));
+        }
+        for (p_idx, &val) in values.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(format!(
+                    "Parameter '{}' (index {}) bound to non-finite value {}",
+                    self.params[p_idx].get_name(),
+                    p_idx,
+                    val
+                ));
+            }
+        }
+        if self.is_dynamic() {
+            return Err(
+                "Per-gate parameter_shift_terms requires a static circuit without dynamic control flow"
+                    .to_string(),
+            );
+        }
+
+        let inv_denom = 1.0 / (2.0 * shift.sin());
+        let base_gates: Result<Vec<Gate>, String> =
+            self.gates.iter().map(|g| g.bind_params(values)).collect();
+        let base_gates = base_gates?;
+
+        let mut terms = Vec::new();
+        for (gate_idx, orig_gate) in self.gates.iter().enumerate() {
+            let Some(angle_expr) = orig_gate.get_param_angle() else {
+                continue;
+            };
+            let coeff = angle_expr.coeff_of(param_id);
+            if coeff == 0.0 {
+                continue;
+            }
+            let mut plus_gates = base_gates.clone();
+            let mut minus_gates = base_gates.clone();
+            plus_gates[gate_idx] = orig_gate.bind_params_with_angle_delta(values, shift)?;
+            minus_gates[gate_idx] = orig_gate.bind_params_with_angle_delta(values, -shift)?;
+
+            let plus_circuit = Circuit::from_parts_with_ancillas(
+                self.name.clone(),
+                self.num_qubits,
+                plus_gates,
+                self.readouts.clone(),
+                self.uncomputed_ancillas.clone(),
+            );
+            let minus_circuit = Circuit::from_parts_with_ancillas(
+                self.name.clone(),
+                self.num_qubits,
+                minus_gates,
+                self.readouts.clone(),
+                self.uncomputed_ancillas.clone(),
+            );
+            terms.push((coeff * inv_denom, plus_circuit, minus_circuit));
+        }
+
+        Ok(terms)
     }
 
     /// Records a local ancilla `QubitId` that was automatically uncomputed back to $|0\rangle$.

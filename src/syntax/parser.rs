@@ -195,6 +195,7 @@ impl Parser {
     fn parse_statement(&mut self) -> Result<Statement, ParseError> {
         match self.current_kind() {
             TokenKind::Let => self.parse_let_statement(),
+            TokenKind::Param => self.parse_param_statement(),
             TokenKind::Return => self.parse_return_statement(),
             TokenKind::For => self.parse_for_statement(),
             TokenKind::While => self.parse_while_statement(),
@@ -250,6 +251,42 @@ impl Parser {
             condition,
             max_iterations,
             body,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    /// Parses `param name[: Float];` or `param name[count];` or `param name: Float[count];`.
+    ///
+    /// @return `Statement::ParamDecl` or `Err(ParseError)`.
+    fn parse_param_statement(&mut self) -> Result<Statement, ParseError> {
+        let start_span = self.expect(&TokenKind::Param)?.get_span();
+        let (name, _) = self.expect_identifier("parameter name")?;
+        let mut count = None;
+        if self.match_kind(&TokenKind::LBracket) {
+            let expr = self.parse_expression()?;
+            self.expect(&TokenKind::RBracket)?;
+            count = Some(expr);
+        } else if self.match_kind(&TokenKind::Colon) {
+            let (ty_name, ty_span) = self.expect_identifier("parameter type")?;
+            if ty_name != "Float" && ty_name != "Param" {
+                return Err(ParseError::new(
+                    format!(
+                        "Symbolic parameter must have type Float, found '{}'",
+                        ty_name
+                    ),
+                    ty_span,
+                ));
+            }
+            if self.match_kind(&TokenKind::LBracket) {
+                let expr = self.parse_expression()?;
+                self.expect(&TokenKind::RBracket)?;
+                count = Some(expr);
+            }
+        }
+        let end_span = self.expect(&TokenKind::Semicolon)?.get_span();
+        Ok(Statement::ParamDecl {
+            name,
+            count,
             span: start_span.merge(end_span),
         })
     }
@@ -467,6 +504,7 @@ impl Parser {
         match name.as_str() {
             "Int" => Ok(TypeAnnotation::Int),
             "Float" => Ok(TypeAnnotation::Float),
+            "Param" => Ok(TypeAnnotation::Param),
             "Bool" => Ok(TypeAnnotation::Bool),
             "Bit" => Ok(TypeAnnotation::Bit),
             "String" => Ok(TypeAnnotation::String),

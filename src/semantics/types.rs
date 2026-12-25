@@ -18,6 +18,7 @@ pub use crate::syntax::ast::CircuitEffect;
 pub enum Type {
     Int,
     Float,
+    Param,
     Bool,
     Bit,
     String,
@@ -58,6 +59,7 @@ impl Type {
         match annotation {
             TypeAnnotation::Int => Type::Int,
             TypeAnnotation::Float => Type::Float,
+            TypeAnnotation::Param => Type::Param,
             TypeAnnotation::Bool => Type::Bool,
             TypeAnnotation::Bit => Type::Bit,
             TypeAnnotation::String => Type::String,
@@ -93,7 +95,10 @@ impl Type {
     }
 
     /// Checks whether a value of type `self` is assignable to `expected` (allowing `Int -> Float`,
-    /// recursively across nested `Array<...>` matrix literals).
+    /// numeric `Int`/`Float -> Param` for symbolic angle slots, and recursively across nested `Array<...>`).
+    ///
+    /// Note that `Type::Param` is intentionally NOT compatible with `Type::Float` so symbolic
+    /// parameters cannot escape into compile-time-only positions.
     ///
     /// @param expected Target type required by an annotation or parameter.
     /// @return `true` when compatible.
@@ -103,6 +108,7 @@ impl Type {
         }
         match (self, expected) {
             (Type::Int, Type::Float) => true,
+            (Type::Int, Type::Param) | (Type::Float, Type::Param) => true,
             (Type::Array(a), Type::Array(b)) => a.is_compatible_with(b),
             _ => false,
         }
@@ -118,6 +124,10 @@ impl Type {
         }
         match (self, other) {
             (Type::Int, Type::Float) | (Type::Float, Type::Int) => Some(Type::Float),
+            (Type::Int, Type::Param)
+            | (Type::Param, Type::Int)
+            | (Type::Float, Type::Param)
+            | (Type::Param, Type::Float) => Some(Type::Param),
             (Type::Array(a), Type::Array(b)) => a.widen_with(b).map(|t| Type::Array(Box::new(t))),
             _ => None,
         }
@@ -133,6 +143,7 @@ impl fmt::Display for Type {
         match self {
             Type::Int => write!(f, "Int"),
             Type::Float => write!(f, "Float"),
+            Type::Param => write!(f, "Param"),
             Type::Bool => write!(f, "Bool"),
             Type::Bit => write!(f, "Bit"),
             Type::String => write!(f, "String"),

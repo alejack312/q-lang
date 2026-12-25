@@ -232,6 +232,7 @@ impl<'a> Lexer<'a> {
         let lexeme = &self.source[start_pos..self.position];
         let kind = match lexeme {
             "let" => TokenKind::Let,
+            "param" => TokenKind::Param,
             "circuit" => TokenKind::Circuit,
             "qfree" => TokenKind::QFree,
             "mfree" => TokenKind::MFree,

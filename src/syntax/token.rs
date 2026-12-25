@@ -14,6 +14,7 @@ use std::fmt;
 pub enum TokenKind {
     // Keywords
     Let,
+    Param,
     Circuit,
     QFree,
     MFree,
@@ -111,6 +112,7 @@ impl fmt::Display for TokenKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TokenKind::Let => write!(f, "'let'"),
+            TokenKind::Param => write!(f, "'param'"),
             TokenKind::Circuit => write!(f, "'circuit'"),
             TokenKind::QFree => write!(f, "'qfree'"),
             TokenKind::MFree => write!(f, "'mfree'"),

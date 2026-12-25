@@ -29,6 +29,7 @@ fn main() {
         "verify" => handle_file_or_code_subcommand("verify", &args[1..]),
         "transpile" => handle_file_or_code_subcommand("transpile", &args[1..]),
         "resources" => handle_file_or_code_subcommand("resources", &args[1..]),
+        "param-shift" => handle_file_or_code_subcommand("param-shift", &args[1..]),
         "emit-ts" => handle_emit_ts(&args[1..]),
         _ => dispatch_command(&args).map(|out| {
             println!("{}", out);
@@ -47,11 +48,12 @@ fn print_usage() {
         "q-lang compiler & statevector/density-matrix simulator (v0.1.0)\n\n\
          USAGE:\n\
          \tqlang check <file.ql | --code \"...\">\n\
-         \tqlang run <file.ql> [--shots N] [--seed S] [--json]\n\
-         \tqlang eval --code \"<ql source>\" [--shots N] [--seed S] [--json]\n\
+         \tqlang run <file.ql> [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--json]\n\
+         \tqlang eval --code \"<ql source>\" [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--json]\n\
          \tqlang qasm <file.ql | --code \"...\">\n\
          \tqlang emit-ts <file.ql> [--out <file.ts>]\n\
-         \tqlang verify <file.ql | --code \"...\"> [--json]\n\
+         \tqlang verify <file.ql | --code \"...\"> [--bind \"v0,v1,...\"] [--json]\n\
+         \tqlang param-shift <file.ql | --code \"...\"> --param <idx|name> --values \"v0,v1,...\" [--shift S] [--shots N] [--seed S]\n\
          \tqlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--qasm]\n\
          \tqlang resources <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all]\n\
          \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\

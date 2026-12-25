@@ -16,6 +16,7 @@ use std::fmt;
 pub enum TypeAnnotation {
     Int,
     Float,
+    Param,
     Bool,
     Bit,
     String,
@@ -44,6 +45,7 @@ impl fmt::Display for TypeAnnotation {
         match self {
             TypeAnnotation::Int => write!(f, "Int"),
             TypeAnnotation::Float => write!(f, "Float"),
+            TypeAnnotation::Param => write!(f, "Param"),
             TypeAnnotation::Bool => write!(f, "Bool"),
             TypeAnnotation::Bit => write!(f, "Bit"),
             TypeAnnotation::String => write!(f, "String"),
@@ -333,6 +335,12 @@ pub enum Statement {
         value: Expr,
         span: Span,
     },
+    /// Symbolic variational parameter declaration: `param theta;` or `param theta[n];`
+    ParamDecl {
+        name: String,
+        count: Option<Expr>,
+        span: Span,
+    },
     /// Bare expression statement (typically a gate call or method invocation).
     Expression { expr: Expr, span: Span },
     /// Return statement inside a circuit block.
@@ -384,6 +392,7 @@ impl Statement {
     pub fn get_span(&self) -> Span {
         match self {
             Statement::Let { span, .. }
+            | Statement::ParamDecl { span, .. }
             | Statement::Expression { span, .. }
             | Statement::Return { span, .. }
             | Statement::ForRange { span, .. }

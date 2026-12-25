@@ -108,6 +108,12 @@ impl Statevector {
     /// @param circuit Core Quantum IR `Circuit` to execute.
     /// @return Final `Statevector` or `Err(String)` if dynamic/noisy or exceeding capacity limits.
     pub fn simulate(circuit: &Circuit) -> Result<Self, String> {
+        if circuit.is_parametric() {
+            return Err(
+                "SimulationError: cannot simulate unbound parametric circuit; call Circuit::bind(...) or pass --bind \"v0,v1,...\" first"
+                    .to_string(),
+            );
+        }
         if circuit.is_dynamic() {
             return Err(
                 "Circuit contains dynamic mid-circuit operations; use Statevector::simulate_dynamic_shot(s) or DensityState::simulate"
@@ -130,6 +136,12 @@ impl Statevector {
         circuit: &Circuit,
         sampler: &mut Sampler,
     ) -> Result<(Self, Vec<u8>), String> {
+        if circuit.is_parametric() {
+            return Err(
+                "SimulationError: cannot simulate unbound parametric circuit; call Circuit::bind(...) or pass --bind \"v0,v1,...\" first"
+                    .to_string(),
+            );
+        }
         let mut state = Self::new(circuit.get_num_qubits())?;
         let mut cbits = vec![0u8; circuit.get_num_cbits()];
         state.execute_ops(circuit.get_ops(), &mut cbits, sampler)?;
@@ -470,6 +482,16 @@ impl Statevector {
                 target,
                 angle,
             } => self.apply_cphase(*control, *target, *angle),
+            Gate::RxParam(_, _)
+            | Gate::RyParam(_, _)
+            | Gate::RzParam(_, _)
+            | Gate::PhaseParam(_, _)
+            | Gate::CPhaseParam { .. } => {
+                return Err(
+                    "SimulationError: cannot execute unbound parametric gate on Statevector; bind symbolic parameters first"
+                        .to_string(),
+                );
+            }
             Gate::Swap(a, b) => self.apply_swap(*a, *b),
             Gate::Ccx {
                 control_a,
