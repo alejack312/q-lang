@@ -18,6 +18,7 @@ pub mod desugar;
 pub mod dispatch;
 pub mod iqp;
 pub mod ir;
+pub mod manybody;
 pub mod mbqc;
 pub mod metrology;
 pub mod optimize;
