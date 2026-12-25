@@ -103,6 +103,33 @@ impl Statevector {
         })
     }
 
+    /// Constructs a `Statevector` directly from a precomputed amplitude buffer of length $2^n$.
+    ///
+    /// @param num_qubits Number of qubits $n$.
+    /// @param amplitudes Complex amplitude vector of length $2^n$.
+    /// @return `Ok(Statevector)` or `Err(String)` if dimensions mismatch or exceed the cap.
+    pub fn from_amplitudes(num_qubits: usize, amplitudes: Vec<Complex>) -> Result<Self, String> {
+        if num_qubits > MAX_SIMULATION_QUBITS {
+            return Err(format!(
+                "Statevector requires {} qubits, exceeding simulator safety cap of {} qubits",
+                num_qubits, MAX_SIMULATION_QUBITS
+            ));
+        }
+        let expected = 1usize << num_qubits;
+        if amplitudes.len() != expected {
+            return Err(format!(
+                "Statevector expected {} amplitudes for {} qubits, got {}",
+                expected,
+                num_qubits,
+                amplitudes.len()
+            ));
+        }
+        Ok(Self {
+            num_qubits,
+            amplitudes,
+        })
+    }
+
     /// Simulates every gate of a static unitary `circuit` starting from $|0\dots 0\rangle$.
     ///
     /// @param circuit Core Quantum IR `Circuit` to execute.

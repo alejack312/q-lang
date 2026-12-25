@@ -29,6 +29,7 @@ fn main() {
         "verify" => handle_file_or_code_subcommand("verify", &args[1..]),
         "verify-symbolic" => handle_file_or_code_subcommand("verify-symbolic", &args[1..]),
         "stabilizer" => handle_file_or_code_subcommand("stabilizer", &args[1..]),
+        "mps" => handle_file_or_code_subcommand("mps", &args[1..]),
         "transpile" => handle_file_or_code_subcommand("transpile", &args[1..]),
         "resources" => handle_file_or_code_subcommand("resources", &args[1..]),
         "param-shift" => handle_file_or_code_subcommand("param-shift", &args[1..]),
@@ -50,9 +51,10 @@ fn print_usage() {
         "q-lang compiler & statevector/density-matrix simulator (v0.1.0)\n\n\
          USAGE:\n\
          \tqlang check <file.ql | --code \"...\">\n\
-         \tqlang run <file.ql> [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--backend statevector|stabilizer] [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
-         \tqlang eval --code \"<ql source>\" [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--backend statevector|stabilizer] [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
+         \tqlang run <file.ql> [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--backend statevector|stabilizer|mps] [--max-bond 32] [--cutoff 1e-12] [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
+         \tqlang eval --code \"<ql source>\" [--bind \"v0,v1,...\"] [--shots N] [--seed S] [--backend statevector|stabilizer|mps] [--max-bond 32] [--cutoff 1e-12] [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
          \tqlang stabilizer <file.ql | --code \"...\"> [--bind \"v0,v1,...\"] [--shots N] [--seed S]\n\
+         \tqlang mps <file.ql | --code \"...\"> [--max-bond 32] [--cutoff 1e-12] [--bind \"v0,v1,...\"] [--shots N] [--seed S]\n\
          \tqlang qasm <file.ql | --code \"...\"> [--uncompute-strategy space|gate|balanced:<K>]\n\
          \tqlang emit-ts <file.ql> [--out <file.ts>]\n\
          \tqlang verify <file.ql | --code \"...\"> [--bind \"v0,v1,...\"] [--uncompute-strategy space|gate|balanced:<K>] [--json]\n\
