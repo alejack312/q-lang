@@ -581,10 +581,19 @@ pub fn mutated_basis_qubits(gate: &Gate) -> Vec<QubitId> {
         | Gate::T(_)
         | Gate::Tdg(_)
         | Gate::Rz(_, _)
+        | Gate::RzParam(_, _)
         | Gate::Phase(_, _)
+        | Gate::PhaseParam(_, _)
         | Gate::Cz { .. }
-        | Gate::CPhase { .. } => Vec::new(),
-        Gate::X(q) | Gate::Y(q) | Gate::H(q) | Gate::Rx(q, _) | Gate::Ry(q, _) => vec![*q],
+        | Gate::CPhase { .. }
+        | Gate::CPhaseParam { .. } => Vec::new(),
+        Gate::X(q)
+        | Gate::Y(q)
+        | Gate::H(q)
+        | Gate::Rx(q, _)
+        | Gate::Ry(q, _)
+        | Gate::RxParam(q, _)
+        | Gate::RyParam(q, _) => vec![*q],
         Gate::Cx { target, .. } | Gate::Ccx { target, .. } => vec![*target],
         Gate::Swap(a, b) => vec![*a, *b],
         Gate::StatePrep { qubits, .. }

@@ -1430,6 +1430,19 @@ fn remap_gate(gate: &Gate, map: &HashMap<QubitId, QubitId>) -> Gate {
         Gate::Ry(q, a) => Gate::Ry(sub(*q), *a),
         Gate::Rz(q, a) => Gate::Rz(sub(*q), *a),
         Gate::Phase(q, a) => Gate::Phase(sub(*q), *a),
+        Gate::RxParam(q, a) => Gate::RxParam(sub(*q), a.clone()),
+        Gate::RyParam(q, a) => Gate::RyParam(sub(*q), a.clone()),
+        Gate::RzParam(q, a) => Gate::RzParam(sub(*q), a.clone()),
+        Gate::PhaseParam(q, a) => Gate::PhaseParam(sub(*q), a.clone()),
+        Gate::CPhaseParam {
+            control,
+            target,
+            angle,
+        } => Gate::CPhaseParam {
+            control: sub(*control),
+            target: sub(*target),
+            angle: angle.clone(),
+        },
         Gate::Cx { control, target } => Gate::Cx {
             control: sub(*control),
             target: sub(*target),
