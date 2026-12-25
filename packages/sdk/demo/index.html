@@ -98,9 +98,11 @@
     <section class="card">
       <div class="toolbar">
         <select id="preset" aria-label="Example preset">
-          <option value="teleport">Dynamic Teleportation + Reset (Milestone 1)</option>
-          <option value="uncompute">Auto-Uncomputation: qfree / mfree / const (Milestone 2)</option>
-          <option value="walk">Quantum Walk on K4 — Try Transpile &amp; Resources! (Milestone 3)</option>
+          <option value="teleport">Dynamic Teleportation + Reset (M1 &amp; M5 CFG Routing)</option>
+          <option value="uncompute">Auto-Uncomputation + Ancilla Recycling (M2 &amp; M6)</option>
+          <option value="parametric">Parametric VQE Ansatz — Symbolic Compile &amp; QASM 3 (M4)</option>
+          <option value="ghz100">100-Qubit Clifford GHZ — Click Stabilizer / Symbolic Verify! (M7)</option>
+          <option value="walk">Quantum Walk on K4 — Try Transpile &amp; Resources! (M3)</option>
           <option value="iqp">IQP 2D Lattice + Small-Angle Init</option>
           <option value="chain">Entangling Chain (C/TS Loops + Qubit Dot-Gates)</option>
           <option value="open">Open Quantum Systems (Noisy Bell + USD POVM)</option>
@@ -108,7 +110,9 @@
           <option value="nocloning">No-Cloning Error Demo</option>
         </select>
         <button id="runBtn" class="primary">Run in WebAssembly</button>
-        <button id="verifyBtn">Verify Equivalence</button>
+        <button id="stabilizerBtn">Stabilizer (1,000q CHP)</button>
+        <button id="verifyBtn">Verify</button>
+        <button id="symbolicBtn">Symbolic Verify (ZX/CHP)</button>
         <button id="qasmBtn">Emit OpenQASM 3.0</button>
       </div>
       <div class="toolbar">
@@ -124,7 +128,7 @@
           <option value="ionq">Basis: IonQ (RX, RY, RZ, CX)</option>
           <option value="elementary">Basis: Elementary</option>
         </select>
-        <button id="transpileBtn">Transpile (SABRE + Zero-Stub QASM)</button>
+        <button id="transpileBtn">Transpile (CFG SABRE + DD)</button>
         <button id="resourcesBtn">Estimate Resources &amp; Warnings</button>
       </div>
       <textarea id="editor" spellcheck="false"></textarea>
@@ -138,7 +142,9 @@
   <script type="module">
     const PRESETS = {
       teleport: `// Milestone 1: Dynamic Mid-Circuit Measurement Feedback + Qubit Reset & Reuse\nlet q0: Qubit = Qubit();\nlet q1: Qubit = Qubit();\nlet q2: Qubit = Qubit();\n\n// Prepare arbitrary state |psi> = Rz(0.6) Ry(1.1) |0> on q0\nq0.ry(1.1);\nq0.rz(0.6);\n\n// Share Bell pair |Phi+> across q1 and q2\nq1.h();\nq1.cx(q2);\n\n// Bell-basis measurement on Alice's qubits into runtime Bits\nq0.cx(q1);\nq0.h();\nlet b0: Bit = q0.measureBit();\nlet b1: Bit = q1.measureBit();\n\n// Real-time classical feedforward corrections on Bob's qubit q2\nif (b1 == 1) { q2.x(); }\nif (b0 == 1) { q2.z(); }\n\n// Reset & reuse q0 after measurement (restores affine availability)\nq0.reset();\nq0.x();\n\n// Uncompute |psi> on q2 -> exact |0> proves fidelity = 1.0!\nq2.rz(-0.6);\nq2.ry(-1.1);\nlet teleport_verified: Measurement = measure(q2);\nlet reused_q0: Measurement = measure(q0);`,
-      uncompute: `// Milestone 2: Silq-style Automatic Ancilla Uncomputation (qfree / mfree / const)\nqfree circuit andOracle(const a: Qubit, const b: Qubit, target: Qubit) {\n  let tmp: Qubit = Qubit();\n  ccx(a, b, tmp);\n  cx(tmp, target);\n  // tmp goes out of scope -> automatically uncomputed back to |0>!\n}\n\nmfree circuit phaseFlipAnd3(const a: Qubit, const b: Qubit, const c: Qubit) {\n  let ab: Qubit = Qubit();\n  let abc: Qubit = Qubit();\n  ccx(a, b, ab);\n  ccx(ab, c, abc);\n  abc.z();\n  // Chained ancillas abc, ab are uncomputed in LIFO order while preserving the -1 phase on |111>!\n}\n\nlet a: Qubit = Qubit();\nlet b: Qubit = Qubit();\nlet c: Qubit = Qubit();\nlet out: Qubit = Qubit();\na.h();\nb.h();\nc.h();\nphaseFlipAnd3(a, b, c);\nandOracle(a, b, out);\nlet result: Measurement = measure(a, b, c, out);`,
+      uncompute: `// Milestone 2 & 6: Silq-style Automatic Ancilla Uncomputation + Physical Qubit Recycling\nqfree circuit andOracle(const a: Qubit, const b: Qubit, target: Qubit) {\n  let tmp: Qubit = Qubit();\n  ccx(a, b, tmp);\n  cx(tmp, target);\n  // tmp goes out of scope -> automatically uncomputed back to |0> and recycled!\n}\n\nmfree circuit phaseFlipAnd3(const a: Qubit, const b: Qubit, const c: Qubit) {\n  let ab: Qubit = Qubit();\n  let abc: Qubit = Qubit();\n  ccx(a, b, ab);\n  ccx(ab, c, abc);\n  abc.z();\n}\n\nlet a: Qubit = Qubit();\nlet b: Qubit = Qubit();\nlet c: Qubit = Qubit();\nlet out: Qubit = Qubit();\na.h();\nb.h();\nc.h();\nphaseFlipAnd3(a, b, c);\nandOracle(a, b, out);\nlet result: Measurement = measure(a, b, c, out);`,
+      parametric: `// Milestone 4: Symbolic Parametric VQE Ansatz (Compile & Route Once -> Emit input float[64] OpenQASM 3.0!)\n// Try "Emit OpenQASM 3.0" or "Transpile (CFG SABRE + DD)"!\nparam theta: Float[4];\nlet q: QRegister = QRegister(4);\n\nfor (let i = 0; i < 4; i++) {\n  q[i].ry(theta[i]);\n}\nfor (let i = 0; i < 3; i++) {\n  q[i].cx(q[i + 1]);\n}\nfor (let i = 0; i < 4; i++) {\n  q[i].rz(2.0 * theta[i] + pi / 4.0);\n}\nlet readout: Measurement = q.measureAll();`,
+      ghz100: `// Milestone 7: 100-Qubit Clifford GHZ State (Far Beyond the 22-Qubit Statevector Wall!)\n// Click "Stabilizer (1,000q CHP)" to simulate 100 qubits in milliseconds, or "Symbolic Verify (ZX/CHP)"!\nlet q: QRegister = QRegister(100);\nq[0].h();\nfor (let i = 0; i < 99; i++) {\n  q[i].cx(q[i + 1]);\n}\nlet ghz: Measurement = q.measureAll();`,
       iqp: `// IQP Circuit on 2D ZZ Lattice + Sparse Erdos-Renyi + Small-Angle Initialization\nlet lattice: Graph = Graph.lattice2d(4);\nlet er: Graph = Graph.erdosRenyi(4, avgDegree: 2.0, seed: 42);\nlet init: Init = Init.smallAngle(std: 0.2, seed: 7);\n\nlet lat_out: Measurement = lattice.iqp(init: init);\nlet er_out: Measurement = er.iqp(init: init);`,
       chain: `// High-level C/Java/TS-style loops, QRegister.size(), and Qubit dot-operator gates\nlet qubits: QRegister = QRegister(6);\n\nfor (let i = 0; i < qubits.size(); i++) {\n  if (i % 2 == 0) {\n    qubits[i].h();\n  }\n}\n\nfor (int i = 0; i < qubits.size() - 1; i++) {\n  qubits[i].cx(qubits[i + 1]);\n}\n\nlet out: Measurement = qubits.measureAll();`,
       walk: `// Discrete & continuous quantum walk on complete graph K4\nlet g: Graph = Graph.complete(4);\nlet discrete: WalkResult = g.quantumWalk(marked: [3], steps: 2);\nlet continuous: WalkResult = g.continuousQuantumWalk(marked: [2], time: pi);`,
@@ -248,8 +254,14 @@
     document.getElementById("runBtn").addEventListener("click", () => {
       runAction(["eval", "--code", editorEl.value]);
     });
+    document.getElementById("stabilizerBtn").addEventListener("click", () => {
+      runAction(["stabilizer", "--code", editorEl.value, "--shots", "64"]);
+    });
     document.getElementById("verifyBtn").addEventListener("click", () => {
       runAction(["verify", "--code", editorEl.value]);
+    });
+    document.getElementById("symbolicBtn").addEventListener("click", () => {
+      runAction(["verify-symbolic", "--code", editorEl.value]);
     });
     document.getElementById("qasmBtn").addEventListener("click", () => {
       runAction(["qasm", "--code", editorEl.value]);
@@ -263,6 +275,7 @@
         targetEl.value,
         "--basis",
         basisEl.value,
+        "--dd",
       ]);
     });
     document.getElementById("resourcesBtn").addEventListener("click", () => {

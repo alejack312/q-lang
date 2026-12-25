@@ -623,6 +623,10 @@ export interface ResourceMetrics {
   readonly twoQubitDepth: number;
   readonly opaqueUnitaryCount: number;
   readonly maxOpaqueUnitaryQubits: number;
+  readonly midCircuitMeasurements?: number;
+  readonly resets?: number;
+  readonly estimatedDurationNs?: number;
+  readonly idleDecoherenceLoss?: number;
   readonly estimatedSuccessProbability: number;
   readonly warnings: readonly string[];
 }
@@ -639,6 +643,8 @@ export interface ResourceReport {
 export interface TranspileOptions {
   readonly target?: HardwareTargetName;
   readonly basis?: NativeBasisName;
+  readonly dynamicalDecoupling?: boolean;
+  readonly uncomputeStrategy?: string;
   readonly binaryPath?: string;
 }
 
@@ -648,27 +654,113 @@ export interface TranspileReport {
   readonly basis: string;
   readonly physicalQubits: number;
   readonly swapsInserted: number;
+  readonly reconciliationSwaps?: number;
   readonly initialLayout: readonly number[];
   readonly finalLayout: readonly number[];
   readonly resources: ResourceMetrics;
   readonly openQasm3: string;
 }
 
+/** Analytic parameter-shift gradient report returned by `computeParamShift`. */
+export interface ParamShiftReport {
+  readonly circuitName: string;
+  readonly paramIndex: number;
+  readonly paramName: string;
+  readonly paramValue: number;
+  readonly shift: number;
+  readonly numTerms: number;
+  readonly shots: number;
+  readonly seed: number;
+  readonly expectationZ0: number;
+  readonly plusExpectationZ0: number;
+  readonly minusExpectationZ0: number;
+  readonly gradientExpectationZ0: number;
+  readonly probZero: number;
+  readonly gradientProbZero: number;
+  readonly probabilities: readonly number[];
+  readonly plusProbabilities: readonly number[];
+  readonly minusProbabilities: readonly number[];
+  readonly gradientProbabilities: readonly number[];
+}
+
+/** Bennett pebble-game space-time schedule report returned by `planBennettPebbling`. */
+export interface PebbleReport {
+  readonly steps: number;
+  readonly strategy: string;
+  readonly budget: number | null;
+  readonly minAncillas: number;
+  readonly peakAncillas: number;
+  readonly totalComputeSteps: number;
+  readonly totalUncomputeSteps: number;
+  readonly totalSteps: number;
+  readonly gateOptimalAncillas: number;
+  readonly gateOptimalSteps: number;
+  readonly spaceOptimalAncillas: number;
+  readonly spaceOptimalSteps: number;
+  readonly ancillaSavings: number;
+  readonly gateOverheadRatio: number;
+  readonly actions: readonly string[];
+}
+
+/** Readout summary returned by `runStabilizer`. */
+export interface StabilizerReadoutSummary {
+  readonly name: string;
+  readonly numQubits: number;
+  readonly mostLikelyBitstring: string;
+  readonly mostLikelyProbability: number;
+  readonly counts: Readonly<Record<string, number>>;
+}
+
+/** High-scale Clifford simulation report returned by `runStabilizer` (1,000+ qubits). */
+export interface StabilizerReport {
+  readonly backend: "chp_stabilizer";
+  readonly numQubits: number;
+  readonly gateCount: number;
+  readonly depth: number;
+  readonly shots: number;
+  readonly seed: number;
+  readonly isDynamic: boolean;
+  readonly readouts: readonly StabilizerReadoutSummary[];
+}
+
+/** Symbolic CHP / ZX-calculus equivalence verification report returned by `verifySymbolic`. */
+export interface SymbolicVerificationReport {
+  readonly name: string;
+  readonly status: "proven_equivalent" | "proven_not_equivalent" | "inconclusive";
+  readonly verified: boolean;
+  readonly method: string;
+  readonly numQubits: number;
+  readonly initialSpiders: number;
+  readonly finalSpiders: number;
+  readonly rewritesApplied: number;
+  readonly gatesBefore: number;
+  readonly gatesAfter: number;
+  readonly depthBefore: number;
+  readonly depthAfter: number;
+}
+
 /**
  * Compiles and executes raw `.ql` source code on the active WebAssembly or native `qlang` runtime.
  *
  * @param source Valid `.ql` source text.
- * @param options Optional shot count, RNG seed, and native binary path override.
+ * @param options Optional shot count, RNG seed, parameter bindings, uncompute strategy, and CLI binary path.
  * @return Parsed `SimulationOutput`.
  * @throws Error if compilation fails or no runtime is initialized in a browser.
  */
-export function executeSource(source: string, options?: RunOptions): SimulationOutput {
+export function executeSource(
+  source: string,
+  options?: RunOptions & { readonly bind?: readonly number[]; readonly uncomputeStrategy?: string },
+): SimulationOutput {
   const shots = options?.shots ?? DEFAULT_SHOTS;
   const seed = options?.seed ?? DEFAULT_SEED;
-  return invokeQlangJson<SimulationOutput>(
-    ["eval", "--code", source, "--shots", String(shots), "--seed", String(seed), "--json"],
-    options?.binaryPath,
-  );
+  const args = ["eval", "--code", source, "--shots", String(shots), "--seed", String(seed), "--json"];
+  if (options?.bind && options.bind.length > 0) {
+    args.push("--bind", options.bind.map((v) => String(v)).join(","));
+  }
+  if (options?.uncomputeStrategy) {
+    args.push("--uncompute-strategy", options.uncomputeStrategy);
+  }
+  return invokeQlangJson<SimulationOutput>(args, options?.binaryPath);
 }
 
 /**
@@ -709,12 +801,13 @@ export function verifySource(source: string, binaryPath?: string): VerificationO
 }
 
 /**
- * Synthesizes opaque unitaries/state-preps, routes via bidirectional SABRE onto a physical
- * coupling map, translates to the target native basis, and returns zero-stub OpenQASM 3.0
- * plus honest resource metrics.
+ * Synthesizes opaque unitaries/state-preps, routes via CFG-aware bidirectional SABRE onto a physical
+ * coupling map (supporting both static unitary and dynamic mid-circuit feedback circuits), translates
+ * to the target native basis, optionally inserts dynamical decoupling pulses (`--dd`), and returns
+ * zero-stub OpenQASM 3.0 plus honest resource metrics.
  *
- * @param source Valid `.ql` source text (unitary circuit).
- * @param options Optional hardware target topology, native basis, and CLI binary path.
+ * @param source Valid `.ql` source text.
+ * @param options Optional hardware target topology, native basis, dynamical decoupling, and CLI binary path.
  * @return Parsed `TranspileReport`.
  */
 export function transpileSource(source: string, options?: TranspileOptions): TranspileReport {
@@ -725,12 +818,18 @@ export function transpileSource(source: string, options?: TranspileOptions): Tra
   if (options?.basis) {
     args.push("--basis", options.basis);
   }
+  if (options?.dynamicalDecoupling) {
+    args.push("--dd");
+  }
+  if (options?.uncomputeStrategy) {
+    args.push("--uncompute-strategy", options.uncomputeStrategy);
+  }
   return invokeQlangJson<TranspileReport>(args, options?.binaryPath);
 }
 
 /**
  * Computes honest hardware resource metrics (CNOT count, T-count, two-qubit depth, NISQ success
- * probability, and Abstraction Cliff warnings) for compiled `.ql` source code.
+ * probability, idle-qubit latency, and Abstraction Cliff warnings) for compiled `.ql` source code.
  *
  * @param source Valid `.ql` source text.
  * @param options Optional hardware target topology, native basis, and CLI binary path.
@@ -747,7 +846,103 @@ export function estimateSourceResources(
   if (options?.basis) {
     args.push("--basis", options.basis);
   }
+  if (options?.uncomputeStrategy) {
+    args.push("--uncompute-strategy", options.uncomputeStrategy);
+  }
   return invokeQlangJson<ResourceReport>(args, options?.binaryPath);
+}
+
+/**
+ * Computes the exact analytic parameter-shift gradient of a symbolic parametric `.ql` circuit.
+ *
+ * @param source Valid parametric `.ql` source declaring `param ...`.
+ * @param param Target parameter index or name (e.g., `0` or `"theta_0"`).
+ * @param values Parameter vector $\vec{\theta}$ at which to evaluate the gradient.
+ * @param options Optional shift (default $\pi/2$), shot count, seed, and CLI binary path.
+ * @return Parsed `ParamShiftReport`.
+ */
+export function computeParamShift(
+  source: string,
+  param: number | string,
+  values: readonly number[],
+  options?: RunOptions & { readonly shift?: number },
+): ParamShiftReport {
+  const args = [
+    "param-shift",
+    "--code",
+    source,
+    "--param",
+    String(param),
+    "--values",
+    values.map((v) => String(v)).join(","),
+  ];
+  if (options?.shift !== undefined) {
+    args.push("--shift", String(options.shift));
+  }
+  if (options?.shots !== undefined) {
+    args.push("--shots", String(options.shots));
+  }
+  if (options?.seed !== undefined) {
+    args.push("--seed", String(options.seed));
+  }
+  return invokeQlangJson<ParamShiftReport>(args, options?.binaryPath);
+}
+
+/**
+ * Solves Bennett's reversible pebble game for a `steps`-stage `qfree` computation chain.
+ *
+ * @param steps Number of reversible computation stages ($N \ge 1$).
+ * @param options Optional ancilla `budget` or `strategy` (`"space"`, `"gate"`, `"balanced:K"`).
+ * @return Parsed `PebbleReport` with peak ancillas, compute/uncompute steps, and schedule.
+ */
+export function planBennettPebbling(
+  steps: number,
+  options?: { readonly budget?: number; readonly strategy?: string; readonly binaryPath?: string },
+): PebbleReport {
+  const args = ["pebble", "--steps", String(steps)];
+  if (options?.budget !== undefined) {
+    args.push("--budget", String(options.budget));
+  }
+  if (options?.strategy) {
+    args.push("--strategy", options.strategy);
+  }
+  return invokeQlangJson<PebbleReport>(args, options?.binaryPath);
+}
+
+/**
+ * Executes a static or dynamic Clifford `.ql` circuit using the bit-packed Aaronson–Gottesman CHP
+ * stabilizer tableau simulator, scaling cleanly to 1,000+ qubits.
+ *
+ * @param source Valid Clifford `.ql` source text.
+ * @param options Optional shot count, seed, parameter bindings, and CLI binary path.
+ * @return Parsed `StabilizerReport`.
+ */
+export function runStabilizer(
+  source: string,
+  options?: RunOptions & { readonly bind?: readonly number[] },
+): StabilizerReport {
+  const shots = options?.shots ?? DEFAULT_SHOTS;
+  const seed = options?.seed ?? DEFAULT_SEED;
+  const args = ["stabilizer", "--code", source, "--shots", String(shots), "--seed", String(seed)];
+  if (options?.bind && options.bind.length > 0) {
+    args.push("--bind", options.bind.map((v) => String(v)).join(","));
+  }
+  return invokeQlangJson<StabilizerReport>(args, options?.binaryPath);
+}
+
+/**
+ * Symbolically verifies optimizer equivalence using CHP stabilizer RREF (Clifford circuits) or
+ * PyZX-style ZX-calculus miter reduction (non-Clifford circuits at 50–200+ qubits).
+ *
+ * @param source Valid `.ql` source text.
+ * @param binaryPath Optional override path to the native `qlang` executable.
+ * @return Parsed `SymbolicVerificationReport`.
+ */
+export function verifySymbolic(source: string, binaryPath?: string): SymbolicVerificationReport {
+  return invokeQlangJson<SymbolicVerificationReport>(
+    ["verify-symbolic", "--code", source],
+    binaryPath,
+  );
 }
 
 /**

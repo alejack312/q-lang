@@ -20,6 +20,7 @@ import {
   checkSource,
   compareSqlVsHeisenberg,
   compileToOpenQasm,
+  computeParamShift,
   DensityMatrix,
   encodeFramedArgs,
   estimateSourceResources,
@@ -30,6 +31,7 @@ import {
   Hypergraph,
   initWasm,
   MbqcPattern,
+  planBennettPebbling,
   QlangWasmRuntime,
   QuantumChannel,
   QuantumRegister,
@@ -39,6 +41,7 @@ import {
   runBb84,
   runPhaseInference,
   runShorFactor,
+  runStabilizer,
   runSuperdenseCoding,
   runTeleportation,
   runVubqcVerification,
@@ -47,6 +50,7 @@ import {
   transpileSource,
   unambiguousStateDiscrimination,
   verifySource,
+  verifySymbolic,
 } from "../src/index.ts";
 
 test("Graph.complete(4).quantumWalk amplifies marked vertex to exact 25/36", () => {
@@ -711,4 +715,74 @@ test("Milestones 1–3 (dynamic feedback, auto-uncomputation, SABRE transpile & 
   assert.ok(transpiled.openQasm3.startsWith("OPENQASM 3.0;"));
   assert.ok(!transpiled.openQasm3.includes("{ }"));
   assert.ok(transpiled.openQasm3.includes("cz "));
+});
+
+test("Milestones 4–7 (parametric VQE, dynamic CFG routing + DD, Bennett pebbling, 100q CHP & ZX verify) run in WASM", () => {
+  // M4: Symbolic parametric ansatz -> compile once, transpile, bind, and compute analytic parameter-shift
+  const paramSrc = [
+    "param theta: Float[2];",
+    "let q: QRegister = QRegister(2);",
+    "q[0].ry(theta[0]);",
+    "q[0].cx(q[1]);",
+    "q[1].rz(theta[1]);",
+    "let out: Measurement = q.measureAll();",
+  ].join("\n");
+  const paramQasm = compileToOpenQasm(paramSrc);
+  assert.ok(paramQasm.includes("input float[64] theta_0;"));
+  const boundSim = executeSource(paramSrc, { bind: [Math.PI, 0.5], shots: 128, seed: 7 });
+  assert.ok(Math.abs(boundSim.outcomes[0].probabilities[0b11] - 1.0) < 1e-6);
+  const ps = computeParamShift(paramSrc, 0, [0.7, 0.3], { shots: 128, seed: 7 });
+  // <Z0> = cos(theta_0) => d/d(theta_0) <Z0> = -sin(0.7)
+  assert.ok(Math.abs(ps.gradientExpectationZ0 - (-Math.sin(0.7))) < 1e-6);
+
+  // M5: Dynamic mid-circuit teleportation transpiled onto linear chain with --dd dynamical decoupling
+  const dynSrc = [
+    "let q0: Qubit = Qubit();",
+    "let q1: Qubit = Qubit();",
+    "let q2: Qubit = Qubit();",
+    "q0.ry(1.1);",
+    "q1.h();",
+    "q1.cx(q2);",
+    "q0.cx(q1);",
+    "q0.h();",
+    "let b0: Bit = q0.measureBit();",
+    "let b1: Bit = q1.measureBit();",
+    "if (b1 == 1) { q2.x(); }",
+    "if (b0 == 1) { q2.z(); }",
+    "let out: Measurement = measure(q2);",
+  ].join("\n");
+  const dynTranspiled = transpileSource(dynSrc, {
+    target: "linear",
+    basis: "ibm-heron",
+    dynamicalDecoupling: true,
+  });
+  assert.ok(dynTranspiled.openQasm3.includes("if ("));
+  assert.ok((dynTranspiled.resources.midCircuitMeasurements ?? 0) >= 2);
+  assert.ok((dynTranspiled.resources.estimatedDurationNs ?? 0) > 1000);
+
+  // M6: Bennett pebble-game space-time frontier
+  const pebble = planBennettPebbling(8, { budget: 4 });
+  assert.equal(pebble.minAncillas, 3);
+  assert.equal(pebble.peakAncillas, 4);
+  assert.equal(pebble.totalSteps, 21);
+  assert.equal(pebble.gateOptimalSteps, 15);
+  assert.equal(pebble.ancillaSavings, 3);
+
+  // M7: 100-qubit Clifford GHZ via CHP stabilizer + symbolic verification directly in WASM!
+  const ghz100 = [
+    "let q: QRegister = QRegister(100);",
+    "q[0].h();",
+    "for (let i = 0; i < 99; i++) { q[i].cx(q[i + 1]); }",
+    "let out: Measurement = q.measureAll();",
+  ].join("\n");
+  const stab = runStabilizer(ghz100, { shots: 32, seed: 42 });
+  assert.equal(stab.backend, "chp_stabilizer");
+  assert.equal(stab.numQubits, 100);
+  const keys = Object.keys(stab.readouts[0].counts);
+  assert.ok(keys.every((k) => k === "0".repeat(100) || k === "1".repeat(100)));
+
+  const sym = verifySymbolic(ghz100);
+  assert.equal(sym.verified, true);
+  assert.equal(sym.status, "proven_equivalent");
+  assert.equal(sym.numQubits, 100);
 });
