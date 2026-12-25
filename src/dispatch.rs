@@ -41,11 +41,13 @@ use crate::qit::matrix::Matrix;
 use crate::qit::state::DensityMatrix;
 use crate::simulator::complex::Complex;
 use crate::simulator::sampler::{SimulationReport, DEFAULT_SEED};
-use crate::simulator::statevector::Statevector;
+use crate::simulator::stabilizer::run_stabilizer_simulation;
+use crate::simulator::statevector::{verify_circuit_equivalence, Statevector, MAX_SIMULATION_QUBITS};
 use crate::transpile::resource::estimate_resources;
 use crate::transpile::target::{HardwareTarget, NativeBasis};
 use crate::transpile::transpile_circuit;
-use crate::{check_source, compile_and_run, compile_and_verify, compile_source};
+use crate::verify::zx::verify_symbolic_equivalence;
+use crate::{check_source, compile_and_run, compile_source, DEFAULT_VERIFY_TOLERANCE};
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -66,6 +68,8 @@ pub fn dispatch_command(args: &[String]) -> Result<String, String> {
         "qasm" => handle_qasm(&args[1..]),
         "emit-ts" => handle_emit_ts(&args[1..]),
         "verify" => handle_verify(&args[1..]),
+        "verify-symbolic" => handle_verify_symbolic(&args[1..]),
+        "stabilizer" => handle_stabilizer(&args[1..]),
         "qit" => handle_qit(&args[1..]),
         "mbqc" => handle_mbqc(&args[1..]),
         "alg" => handle_alg(&args[1..]),
@@ -195,18 +199,35 @@ fn handle_check(args: &[String]) -> Result<String, String> {
     Ok("OK: syntax, static types, and quantum no-cloning checks passed.".to_string())
 }
 
-/// Handles `eval --code "<ql>" [--name N] [--shots N] [--seed S] [--json]`.
+/// Handles `eval --code "<ql>" [--name N] [--shots N] [--seed S] [--backend statevector|stabilizer] [--json]`.
 ///
 /// @param args Arguments following `eval`.
 /// @return JSON or formatted human simulation summary.
 fn handle_eval(args: &[String]) -> Result<String, String> {
     let source = get_flag_value(args, "--code").ok_or_else(|| {
-        "Usage: qlang eval --code \"<source>\" [--shots N] [--seed S] [--json]".to_string()
+        "Usage: qlang eval --code \"<source>\" [--shots N] [--seed S] [--backend statevector|stabilizer] [--json]".to_string()
     })?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
     let shots = get_flag_usize(args, "--shots")?.unwrap_or(DEFAULT_SHOTS);
     let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
     let as_json = args.iter().any(|a| a == "--json");
+
+    if let Some(backend) = get_flag_value(args, "--backend") {
+        match backend.to_ascii_lowercase().as_str() {
+            "stabilizer" | "chp" => {
+                let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+                let report = run_stabilizer_simulation(compiled.get_optimized_circuit(), shots, seed)?;
+                return Ok(report.to_json());
+            }
+            "statevector" | "default" => {}
+            other => {
+                return Err(format!(
+                    "Unknown --backend '{}', expected statevector or stabilizer",
+                    other
+                ));
+            }
+        }
+    }
 
     let (compiled, report) =
         compile_and_run(&name, &source, shots, seed).map_err(|e| e.to_string())?;
@@ -219,6 +240,25 @@ fn handle_eval(args: &[String]) -> Result<String, String> {
             &report,
         ))
     }
+}
+
+/// Handles `stabilizer --code "<ql>" [--name N] [--shots N] [--seed S]` using the CHP tableau simulator.
+///
+/// Supports static and dynamic Clifford circuits scaling to 1,000+ qubits in polynomial time.
+///
+/// @param args Arguments following `stabilizer`.
+/// @return Compact JSON simulation report or `Err(String)` if non-Clifford.
+fn handle_stabilizer(args: &[String]) -> Result<String, String> {
+    let source = get_flag_value(args, "--code").ok_or_else(|| {
+        "Usage: qlang stabilizer <file.ql | --code \"<source>\"> [--shots N] [--seed S]".to_string()
+    })?;
+    let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
+    let shots = get_flag_usize(args, "--shots")?.unwrap_or(DEFAULT_SHOTS);
+    let seed = get_flag_u64(args, "--seed")?.unwrap_or(DEFAULT_SEED);
+
+    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let report = run_stabilizer_simulation(compiled.get_optimized_circuit(), shots, seed)?;
+    Ok(report.to_json())
 }
 
 /// Handles `qasm --code "<ql>" [--name N]` emitting optimized OpenQASM 3.0.
@@ -245,7 +285,10 @@ fn handle_emit_ts(args: &[String]) -> Result<String, String> {
     Ok(compiled.get_typescript().to_string())
 }
 
-/// Handles `verify --code "<ql>" [--name N] [--json]` proving optimizer equivalence differentially.
+/// Handles `verify --code "<ql>" [--name N] [--json]` proving optimizer equivalence.
+///
+/// Uses exact differential statevector/density-matrix verification up to 22 qubits and
+/// automatically falls back to symbolic CHP stabilizer / ZX-calculus verification above 22 qubits.
 ///
 /// @param args Arguments following `verify`.
 /// @return Verification summary string (human-readable or JSON).
@@ -254,8 +297,54 @@ fn handle_verify(args: &[String]) -> Result<String, String> {
         .ok_or_else(|| "Missing source string after --code".to_string())?;
     let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
     let as_json = args.iter().any(|a| a == "--json");
-    let (compiled, fidelity) = compile_and_verify(&name, &source).map_err(|e| e.to_string())?;
+    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
     let opt = compiled.get_optimization_report();
+    let unopt = compiled.get_unoptimized_circuit();
+    let opt_circ = compiled.get_optimized_circuit();
+
+    if opt_circ.get_num_qubits() > MAX_SIMULATION_QUBITS
+        && !opt_circ.is_dynamic()
+        && !opt_circ.is_noisy()
+    {
+        let sym = verify_symbolic_equivalence(unopt, opt_circ, None)?;
+        if !sym.is_proven_equivalent() {
+            return Err(format!(
+                "Symbolic verification failed for '{}' ({}): status = {}",
+                name,
+                sym.get_method(),
+                sym.get_status().as_str()
+            ));
+        }
+        if as_json {
+            return Ok(format!(
+                "{{\"name\":\"{}\",\"verified\":true,\"method\":\"{}\",\"status\":\"{}\",\"numQubits\":{},\"initialSpiders\":{},\"finalSpiders\":{},\"rewritesApplied\":{},\"fidelity\":1.000000000000,\"gatesBefore\":{},\"gatesAfter\":{},\"depthBefore\":{},\"depthAfter\":{}}}",
+                escape_json_str(&name),
+                sym.get_method(),
+                sym.get_status().as_str(),
+                sym.get_num_qubits(),
+                sym.get_initial_spiders(),
+                sym.get_final_spiders(),
+                sym.get_rewrites_applied(),
+                opt.get_gates_before(),
+                opt.get_gates_after(),
+                opt.get_depth_before(),
+                opt.get_depth_after()
+            ));
+        }
+        return Ok(format!(
+            "VERIFIED '{}' (symbolic:{}, {} qubits): {} (gates: {} -> {}, depth: {} -> {})",
+            name,
+            sym.get_method(),
+            sym.get_num_qubits(),
+            sym.get_status().as_str(),
+            opt.get_gates_before(),
+            opt.get_gates_after(),
+            opt.get_depth_before(),
+            opt.get_depth_after()
+        ));
+    }
+
+    let fidelity = verify_circuit_equivalence(unopt, opt_circ, DEFAULT_VERIFY_TOLERANCE)?;
     if as_json {
         Ok(format!(
             "{{\"name\":\"{}\",\"verified\":true,\"fidelity\":{:.12},\"gatesBefore\":{},\"gatesAfter\":{},\"depthBefore\":{},\"depthAfter\":{}}}",
@@ -277,6 +366,40 @@ fn handle_verify(args: &[String]) -> Result<String, String> {
             opt.get_depth_after()
         ))
     }
+}
+
+/// Handles `verify-symbolic --code "<ql>" [--name N]` verifying unoptimized vs. optimized IR
+/// symbolically via CHP stabilizer RREF (Clifford) or ZX-calculus rewriting (non-Clifford).
+///
+/// @param args Arguments following `verify-symbolic`.
+/// @return Compact JSON report string or `Err(String)`.
+fn handle_verify_symbolic(args: &[String]) -> Result<String, String> {
+    let source = get_flag_value(args, "--code").ok_or_else(|| {
+        "Usage: qlang verify-symbolic <file.ql | --code \"<source>\">".to_string()
+    })?;
+    let name = get_flag_value(args, "--name").unwrap_or_else(|| "inline_program".to_string());
+    let compiled = compile_source(&name, &source).map_err(|e| e.to_string())?;
+    let opt = compiled.get_optimization_report();
+    let sym = verify_symbolic_equivalence(
+        compiled.get_unoptimized_circuit(),
+        compiled.get_optimized_circuit(),
+        None,
+    )?;
+    Ok(format!(
+        "{{\"name\":\"{}\",\"status\":\"{}\",\"verified\":{},\"method\":\"{}\",\"numQubits\":{},\"initialSpiders\":{},\"finalSpiders\":{},\"rewritesApplied\":{},\"gatesBefore\":{},\"gatesAfter\":{},\"depthBefore\":{},\"depthAfter\":{}}}",
+        escape_json_str(&name),
+        sym.get_status().as_str(),
+        sym.is_proven_equivalent(),
+        sym.get_method(),
+        sym.get_num_qubits(),
+        sym.get_initial_spiders(),
+        sym.get_final_spiders(),
+        sym.get_rewrites_applied(),
+        opt.get_gates_before(),
+        opt.get_gates_after(),
+        opt.get_depth_before(),
+        opt.get_depth_after()
+    ))
 }
 
 /// Dispatches `qit` subcommands for channels, Choi matrices, Stinespring dilations, and state analysis.

@@ -27,6 +27,8 @@ fn main() {
         "run" => handle_run(&args[1..]),
         "qasm" => handle_file_or_code_subcommand("qasm", &args[1..]),
         "verify" => handle_file_or_code_subcommand("verify", &args[1..]),
+        "verify-symbolic" => handle_file_or_code_subcommand("verify-symbolic", &args[1..]),
+        "stabilizer" => handle_file_or_code_subcommand("stabilizer", &args[1..]),
         "transpile" => handle_file_or_code_subcommand("transpile", &args[1..]),
         "resources" => handle_file_or_code_subcommand("resources", &args[1..]),
         "emit-ts" => handle_emit_ts(&args[1..]),
@@ -48,10 +50,12 @@ fn print_usage() {
          USAGE:\n\
          \tqlang check <file.ql | --code \"...\">\n\
          \tqlang run <file.ql> [--shots N] [--seed S] [--json]\n\
-         \tqlang eval --code \"<ql source>\" [--shots N] [--seed S] [--json]\n\
+         \tqlang eval --code \"<ql source>\" [--shots N] [--seed S] [--backend statevector|stabilizer] [--json]\n\
+         \tqlang stabilizer <file.ql | --code \"...\"> [--shots N] [--seed S]\n\
          \tqlang qasm <file.ql | --code \"...\">\n\
          \tqlang emit-ts <file.ql> [--out <file.ts>]\n\
          \tqlang verify <file.ql | --code \"...\"> [--json]\n\
+         \tqlang verify-symbolic <file.ql | --code \"...\">\n\
          \tqlang transpile <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all] [--basis elementary|ibm-eagle|ibm-heron|ionq] [--qasm]\n\
          \tqlang resources <file.ql | --code \"...\"> [--target linear|grid|heavy-hex|all-to-all]\n\
          \tqlang qit <channel|apply|analyze-state|compare|usd> [flags]\n\

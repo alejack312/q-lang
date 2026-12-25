@@ -27,6 +27,7 @@ pub mod semantics;
 pub mod simulator;
 pub mod syntax;
 pub mod transpile;
+pub mod verify;
 pub mod wasm;
 
 use crate::codegen::qasm::emit_openqasm3;
